@@ -1,0 +1,11 @@
+dependencies:
+  idf:
+    version: ">=5.5"
+  espressif/cjson: "1.7.19~2"
+  waveshare/esp32_s3_touch_amoled_1_75:
+    version: "3.0.1"
+  # motion_service talks to the QMI8658 directly and used to inherit this
+  # transitively from the Gravitysphere component. Gravitysphere is no longer
+  # installed, so the dependency is declared here, where the remaining user is.
+  waveshare/qmi8658:
+    version: "*"
