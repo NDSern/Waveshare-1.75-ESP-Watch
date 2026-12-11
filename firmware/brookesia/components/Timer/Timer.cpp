@@ -46,16 +46,21 @@ constexpr uint32_t TICK_PERIOD_MS = 200;
  * finest resolution the display needs then, and it keeps the idle wake count
  * down while a timer runs in the background. */
 constexpr uint32_t TICK_PERIOD_DARK_MS = 1000;
-/* Battery-ring pulse period, used only while the alert is pending behind
- * another app (the ring is then the only Timer element on screen).
+/* Alert flash period: one half-cycle lit, one dimmed (1 Hz).
  *
- * In front, the alert no longer blinks at all. Toggling the 300 px arc and the
- * digits every 500 ms reached the glass as a top-to-bottom wipe of 12-row
- * strips (single small draw buffer, no tearing-effect pin), which read as the
- * whole screen flashing. Commercial watches show a steady "time's up" screen
- * with a count-up of the overrun and two big actions; the count-up itself (a
- * label-sized repaint once a second) is the motion that draws the eye. */
+ * In front, the whole screen flashes through the panel's brightness register
+ * (screen_wake::set_brightness_cap), not by restyling widgets. Toggling the
+ * arc and digits used to reach the glass as a top-to-bottom wipe of 12-row
+ * strips (single small draw buffer, no tearing-effect pin); a brightness
+ * write is one QSPI command, repaints nothing and changes every pixel at
+ * once. Behind another app the battery ring pulses instead, so the flash
+ * never fights another app's own brightness cap (navigation). */
 constexpr uint32_t BLINK_PERIOD_MS = 500;
+/* Brightness of the dim half of the flash, 0-100. Low enough to read as a
+ * clear flash against the user's level, high enough that the Stop button
+ * stays visible in the dark phase. */
+constexpr int ALERT_FLASH_DIM_PCT = 12;
+constexpr int STOP_W = 168;
 /* How long a finished timer holds the panel lit and pulses the ring before it
  * lets the display sleep normally. The alert stays pending (and keeps counting)
  * until dismissed; it just stops burning the battery on an unattended watch. */
@@ -68,7 +73,6 @@ constexpr int CTRL_W = 104;
 constexpr int CTRL_H = 72;
 constexpr int CTRL_DX = 60;
 constexpr int CTRL_DY = 82;
-constexpr int64_t SNOOZE_S = 60;
 
 /* Manual editor opening position: one minute. Starting from 00:00 would leave
  * the Start button inert until the user turned a roller, and a dead button on a
@@ -223,6 +227,7 @@ bool Timer::close()
     /* Leaving the app does not stop the countdown: the user asked for it to
      * keep running and alert at zero from wherever they are. */
     _foreground = false;
+    setFlashDim(false);
     if (_state.load() != State::Alert) {
         releaseKeepAwake();
     }
@@ -237,6 +242,7 @@ bool Timer::close()
 bool Timer::pause()
 {
     _foreground = false;
+    setFlashDim(false);
     if (_state.load() != State::Alert) {
         releaseKeepAwake();
     }
@@ -475,7 +481,8 @@ void Timer::buildUi()
     lv_obj_align(_caption_label, LV_ALIGN_CENTER, 0, -74);
 
     /* Visible controls, as on commercial watches: secondary action on the
-     * left (Cancel / +1 min), primary on the right (Pause / Resume / Stop).
+     * left (Cancel), primary on the right (Pause / Resume); the alert shows
+     * only Stop, centred (syncControls).
      * The double tap still dismisses a finished timer from any app. */
     auto make_ctrl = [this](int dx, lv_event_cb_t cb, lv_obj_t **label_out) {
         lv_obj_t *button = lv_button_create(_running_view);
@@ -583,8 +590,19 @@ void Timer::syncControls()
     uint32_t caption_col = COLOR_MUTED;
     char caption[40] = "";
 
+    /* Alert has one action, Stop, as a wide button in the middle; the
+     * counting states have Cancel on the left and Pause/Resume on the right. */
     if (state == State::Alert) {
-        lv_label_set_text(_left_label, "+1 min");
+        lv_obj_add_flag(_left_button, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_width(_right_button, STOP_W);
+        lv_obj_align(_right_button, LV_ALIGN_CENTER, 0, CTRL_DY);
+    } else {
+        lv_obj_remove_flag(_left_button, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_width(_right_button, CTRL_W);
+        lv_obj_align(_right_button, LV_ALIGN_CENTER, CTRL_DX, CTRL_DY);
+    }
+
+    if (state == State::Alert) {
         lv_label_set_text(_right_label, "Stop");
         primary_bg = COLOR_ALERT;
         primary_fg = COLOR_ON_ALERT;
@@ -606,10 +624,7 @@ void Timer::syncControls()
             snprintf(caption, sizeof(caption), "of %s", total);
         }
     }
-    lv_obj_set_style_text_font(_left_label,
-                               state == State::Alert ? &lv_font_montserrat_22
-                                                     : &lv_font_montserrat_28,
-                               LV_PART_MAIN);
+    lv_obj_set_style_text_font(_left_label, &lv_font_montserrat_28, LV_PART_MAIN);
     lv_obj_set_style_text_font(_right_label,
                                state == State::Alert ? &lv_font_montserrat_22
                                                      : &lv_font_montserrat_28,
@@ -844,11 +859,6 @@ void Timer::leftButtonCb(lv_event_t *event)
         return;
     }
     switch (self->_state.load()) {
-    case State::Alert:
-        /* +1 min: leave the alert and run a fresh one-minute countdown. */
-        self->exitAlert();
-        self->startCountdown(SNOOZE_S * 1000000LL);
-        break;
     case State::Running:
     case State::Paused:
         self->stopCountdown();
@@ -915,16 +925,29 @@ void Timer::quietAlert()
         _blink_timer = nullptr;
     }
     brookesia::system_status::clear_battery_ring_pulse();
+    setFlashDim(false);
     brookesia::screen_wake::set_keep_awake(false);
     ESP_LOGI(TAG, "Timer alert unattended for %lld s; letting the display sleep",
              static_cast<long long>(ALERT_ATTENTION_US / 1000000));
 }
 
+void Timer::setFlashDim(bool dim)
+{
+    /* Only ever moves the cap this app set; 100 lifts it back to the user's
+     * own brightness (screen_wake keeps that setting untouched). */
+    if (dim == _flash_dimmed) {
+        return;
+    }
+    _flash_dimmed = dim;
+    brookesia::screen_wake::set_brightness_cap(dim ? ALERT_FLASH_DIM_PCT : 100);
+}
+
 void Timer::applyAlertVisuals()
 {
     /* Restyle the run view in place: full red arc, "Time's up", a red
-     * count-up and Stop / +1 min. Nothing is created, so there is no overlay
-     * to route taps through. Styled once; it does not blink. */
+     * count-up and one Stop button. Nothing is created, so there is no overlay
+     * to route taps through. The widgets stay still; the flash is brightness
+     * only (blinkTimerCb). */
     if (_running_view == nullptr) {
         return;
     }
@@ -945,14 +968,19 @@ void Timer::applyAlertVisuals()
 
 void Timer::startAlertBlink()
 {
-    /* Only the battery ring pulses, and only while another app is in front
-     * (blinkTimerCb). Once the attention window has passed nothing pulses. */
+    /* In front the whole panel flashes (brightness); behind another app the
+     * battery ring pulses (blinkTimerCb). Once the attention window has passed
+     * nothing flashes. */
     if (_alert_quiet) {
         return;
     }
     _alert_lit = true;
     if (!_foreground) {
         brookesia::system_status::set_battery_ring_pulse(false);
+    } else {
+        /* Back in front after pulsing the ring from behind another app: the
+         * ring goes back to normal and the brightness flash takes over. */
+        brookesia::system_status::clear_battery_ring_pulse();
     }
     if (_blink_timer == nullptr) {
         _blink_timer = lv_timer_create(blinkTimerCb, BLINK_PERIOD_MS, this);
@@ -997,6 +1025,7 @@ void Timer::exitAlert()
         _blink_timer = nullptr;
     }
     brookesia::system_status::clear_battery_ring_pulse();
+    setFlashDim(false);
     const bool was_alert = _state.load() == State::Alert;
     if (was_alert) {
         _state.store(State::Idle);
@@ -1047,26 +1076,33 @@ void Timer::blinkTimerCb(lv_timer_t *timer)
     if (self == nullptr) {
         return;
     }
-    /* Nothing to animate while the panel is dark; the phase resumes on wake. */
+    /* Nothing to animate while the panel is dark; the phase resumes on wake.
+     * Never leave the cap down across a dark period. */
     if (!brookesia::screen_wake::is_screen_on()) {
+        self->setFlashDim(false);
         return;
     }
-    /* In front, the timer view itself carries the alert and nothing pulses:
-     * the ring is a 464 px square on the system layer, and every change of it
-     * reaches the glass as ~39 sequential 12-row strips - a full-screen wipe
-     * for a 3 px stroke. Keep it steady and lit. */
+    lv_indev_t *indev = lv_indev_active();
+    const bool pressed =
+        indev != nullptr && lv_indev_get_state(indev) == LV_INDEV_STATE_PRESSED;
     if (self->_foreground) {
-        if (!self->_alert_lit) {
+        /* Flash the whole screen with the panel brightness: no widget is
+         * touched, so nothing repaints and there is no strip wipe. The ring is
+         * left steady (repainting its 464 px square would be that wipe). A
+         * finger on the glass holds the lit phase so Stop is easy to see. */
+        if (pressed) {
             self->_alert_lit = true;
-            brookesia::system_status::set_battery_ring_pulse(false);
+        } else {
+            self->_alert_lit = !self->_alert_lit;
         }
+        self->setFlashDim(!self->_alert_lit);
         return;
     }
+    self->setFlashDim(false);
     /* Backgrounded, the ring is the only Timer element on screen, so it is the
      * one thing that pulses. Hold still while a finger is down so a repaint in
      * flight cannot cost the press that completes a dismissing double tap. */
-    lv_indev_t *indev = lv_indev_active();
-    if (indev != nullptr && lv_indev_get_state(indev) == LV_INDEV_STATE_PRESSED) {
+    if (pressed) {
         return;
     }
     self->_alert_lit = !self->_alert_lit;

@@ -62,6 +62,8 @@ private:
      * separate overlay, so there is nothing to route taps through. */
     lv_timer_t *_blink_timer = nullptr;
     bool _alert_lit = false;
+    /* True while the alert flash has the brightness cap lowered. */
+    bool _flash_dimmed = false;
     /* True while this app owns the lit double-tap gesture. Tracked so the
      * handler is installed exactly once per mode change. */
     bool _handler_installed = false;
@@ -93,6 +95,7 @@ private:
     void resumeCountdown();
     void updateAlertView();
     void quietAlert();
+    void setFlashDim(bool dim);
     static void leftButtonCb(lv_event_t *event);
     static void rightButtonCb(lv_event_t *event);
     void destroyUi();

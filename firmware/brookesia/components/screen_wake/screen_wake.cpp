@@ -797,9 +797,11 @@ void set_brightness_cap(int pct)
     const int current = bsp_display_brightness_get();
     if (pct < current) {
         bsp_display_brightness_set(pct);
-    } else if (pct > previous && current == previous) {
+    } else if (pct > previous && current <= previous) {
         // Lifting a cap we applied ourselves: go back to the user's level,
-        // still honouring whatever cap remains.
+        // still honouring whatever cap remains. "<=", not "==": the BSP keeps
+        // brightness as 0-255 and its getter floors, so a cap of 12 reads back
+        // as 11 and an exact match would leave the panel stuck at the cap.
         bsp_display_brightness_set(capped_brightness(s_brightness));
     }
 }
