@@ -46,17 +46,29 @@ constexpr uint32_t TICK_PERIOD_MS = 200;
  * finest resolution the display needs then, and it keeps the idle wake count
  * down while a timer runs in the background. */
 constexpr uint32_t TICK_PERIOD_DARK_MS = 1000;
-/* The end-of-timer pulse: elements go dim, then back to full colour. 500 ms is
- * a slow heartbeat. At the 80 ms it started as, the red arc and the red digits
- * vanished and returned 12.5 times a second, which reads as the whole screen
- * strobe-flashing and saturates the LVGL task hard enough that touch samples
- * are dropped - the reason stopping used to need several taps. */
+/* Battery-ring pulse period, used only while the alert is pending behind
+ * another app (the ring is then the only Timer element on screen).
+ *
+ * In front, the alert no longer blinks at all. Toggling the 300 px arc and the
+ * digits every 500 ms reached the glass as a top-to-bottom wipe of 12-row
+ * strips (single small draw buffer, no tearing-effect pin), which read as the
+ * whole screen flashing. Commercial watches show a steady "time's up" screen
+ * with a count-up of the overrun and two big actions; the count-up itself (a
+ * label-sized repaint once a second) is the motion that draws the eye. */
 constexpr uint32_t BLINK_PERIOD_MS = 500;
-/* Dimmed, never hidden: "blink" here means the elements lose brightness, not
- * that they disappear. 50% is the floor: at the 30% this started as, the red
- * arc blended to 1.65:1 against black - indistinguishable from off, which read
- * as flashing rather than pulsing. This stays visible while clearly dimmer. */
-constexpr lv_opa_t ALERT_DIM_OPA = LV_OPA_50;
+/* How long a finished timer holds the panel lit and pulses the ring before it
+ * lets the display sleep normally. The alert stays pending (and keeps counting)
+ * until dismissed; it just stops burning the battery on an unattended watch. */
+constexpr int64_t ALERT_ATTENTION_US = 60LL * 1000000LL;
+/* Arc on the rim, inside the 3 px battery ring: leaves the middle for digits,
+ * caption and two 72 px (~7 mm) buttons. */
+constexpr int ARC_D = 420;
+constexpr int ARC_W = 10;
+constexpr int CTRL_W = 104;
+constexpr int CTRL_H = 72;
+constexpr int CTRL_DX = 60;
+constexpr int CTRL_DY = 82;
+constexpr int64_t SNOOZE_S = 60;
 
 /* Manual editor opening position: one minute. Starting from 00:00 would leave
  * the Start button inert until the user turned a roller, and a dead button on a
@@ -87,6 +99,9 @@ constexpr uint32_t COLOR_ACCENT = 0x27C1A8;
 constexpr uint32_t COLOR_TEXT = 0xF2F4F8;
 constexpr uint32_t COLOR_MUTED = 0x9BA0AE;
 constexpr uint32_t COLOR_ALERT = 0xFF453A;
+constexpr uint32_t COLOR_ARC_TRACK = 0x1B1D26;
+constexpr uint32_t COLOR_ON_ACCENT = 0x04221D;
+constexpr uint32_t COLOR_ON_ALERT = 0x2A0705;
 
 void format_clock(int64_t seconds, char *buffer, size_t capacity)
 {
@@ -187,7 +202,7 @@ bool Timer::run()
          * and (re)start the blink; the state itself is already Alert. */
         applyAlertVisuals();
         startAlertBlink();
-    } else if (_state.load() == State::Running) {
+    } else if (_state.load() == State::Running || _state.load() == State::Paused) {
         showRunning();
     } else if (_state.load() == State::Editing) {
         showEditor();
@@ -234,7 +249,7 @@ bool Timer::resume()
     _foreground = true;
     if (_state.load() == State::Running) {
         brookesia::screen_wake::set_keep_awake(true);
-    } else if (_state.load() == State::Alert) {
+    } else if (_state.load() == State::Alert && !_alert_quiet) {
         applyAlertVisuals();
         startAlertBlink();
     }
@@ -428,7 +443,7 @@ void Timer::buildUi()
     lv_obj_add_flag(_running_view, LV_OBJ_FLAG_HIDDEN);
 
     _progress_arc = lv_arc_create(_running_view);
-    lv_obj_set_size(_progress_arc, 300, 300);
+    lv_obj_set_size(_progress_arc, ARC_D, ARC_D);
     lv_obj_center(_progress_arc);
     lv_arc_set_rotation(_progress_arc, 270);
     lv_arc_set_bg_angles(_progress_arc, 0, 360);
@@ -437,9 +452,9 @@ void Timer::buildUi()
     lv_obj_remove_style(_progress_arc, nullptr, LV_PART_KNOB);
     lv_obj_remove_flag(_progress_arc, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(_progress_arc, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_arc_width(_progress_arc, 8, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(_progress_arc, 8, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(_progress_arc, lv_color_hex(0x1B1D26), LV_PART_MAIN);
+    lv_obj_set_style_arc_width(_progress_arc, ARC_W, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(_progress_arc, ARC_W, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(_progress_arc, lv_color_hex(COLOR_ARC_TRACK), LV_PART_MAIN);
     lv_obj_set_style_arc_color(_progress_arc, lv_color_hex(COLOR_ACCENT), LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(_progress_arc, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_border_opa(_progress_arc, LV_OPA_TRANSP, LV_PART_MAIN);
@@ -449,10 +464,35 @@ void Timer::buildUi()
     lv_label_set_text(_countdown_label, "00:00");
     lv_obj_set_style_text_font(_countdown_label, &lv_font_montserrat_44, LV_PART_MAIN);
     lv_obj_set_style_text_color(_countdown_label, lv_color_hex(COLOR_TEXT), LV_PART_MAIN);
-    lv_obj_center(_countdown_label);
+    lv_obj_align(_countdown_label, LV_ALIGN_CENTER, 0, -16);
+    _last_text[0] = '\0';
 
-    /* No hint text and no stop button: a double tap anywhere on the glass
-     * stops the timer (see Timer::onDoubleTap). */
+    /* Context line: the set duration while counting, "Paused", or "Time's up". */
+    _caption_label = lv_label_create(_running_view);
+    lv_label_set_text(_caption_label, "");
+    lv_obj_set_style_text_font(_caption_label, &lv_font_montserrat_22, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_caption_label, lv_color_hex(COLOR_MUTED), LV_PART_MAIN);
+    lv_obj_align(_caption_label, LV_ALIGN_CENTER, 0, -74);
+
+    /* Visible controls, as on commercial watches: secondary action on the
+     * left (Cancel / +1 min), primary on the right (Pause / Resume / Stop).
+     * The double tap still dismisses a finished timer from any app. */
+    auto make_ctrl = [this](int dx, lv_event_cb_t cb, lv_obj_t **label_out) {
+        lv_obj_t *button = lv_button_create(_running_view);
+        lv_obj_set_size(button, CTRL_W, CTRL_H);
+        lv_obj_align(button, LV_ALIGN_CENTER, dx, CTRL_DY);
+        lv_obj_set_style_radius(button, CTRL_H / 2, LV_PART_MAIN);
+        lv_obj_set_style_shadow_width(button, 0, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(button, lv_color_hex(COLOR_CELL), LV_PART_MAIN);
+        lv_obj_add_event_cb(button, cb, LV_EVENT_CLICKED, this);
+        lv_obj_t *label = lv_label_create(button);
+        lv_obj_set_style_text_font(label, &lv_font_montserrat_22, LV_PART_MAIN);
+        lv_obj_center(label);
+        *label_out = label;
+        return button;
+    };
+    _left_button = make_ctrl(-CTRL_DX, leftButtonCb, &_left_label);
+    _right_button = make_ctrl(CTRL_DX, rightButtonCb, &_right_label);
 }
 
 void Timer::destroyUi()
@@ -465,6 +505,11 @@ void Timer::destroyUi()
     _roller_min = nullptr;
     _roller_sec = nullptr;
     _start_button = nullptr;
+    _caption_label = nullptr;
+    _left_button = nullptr;
+    _left_label = nullptr;
+    _right_button = nullptr;
+    _right_label = nullptr;
     /* The core owns the app screen and deletes it with the app; the widgets
      * above are all its children. */
 }
@@ -503,12 +548,86 @@ void Timer::showRunning()
     lv_obj_add_flag(_presets_view, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(_editor_view, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(_running_view, LV_OBJ_FLAG_HIDDEN);
+    syncControls();
     updateRunningView();
     /* The user asked for the panel to stay lit for the whole countdown, but
      * only while they are looking at it: keep_awake is released on pause so a
-     * backgrounded timer does not hold the display on. */
+     * backgrounded timer does not hold the display on. A paused timer is not
+     * going anywhere, so it lets the panel sleep. */
     if (_foreground) {
-        brookesia::screen_wake::set_keep_awake(true);
+        brookesia::screen_wake::set_keep_awake(_state.load() == State::Running);
+    }
+}
+
+void Timer::setCountdownText(const char *text)
+{
+    /* lv_label_set_text() invalidates even for identical text, and the tick
+     * runs at 5 Hz; only repaint when the second actually changes. */
+    if (_countdown_label == nullptr || strcmp(_last_text, text) == 0) {
+        return;
+    }
+    snprintf(_last_text, sizeof(_last_text), "%s", text);
+    lv_label_set_text(_countdown_label, text);
+}
+
+void Timer::syncControls()
+{
+    if (_left_label == nullptr || _right_label == nullptr) {
+        return;
+    }
+    const State state = _state.load();
+    uint32_t primary_bg = COLOR_ACCENT;
+    uint32_t primary_fg = COLOR_ON_ACCENT;
+    uint32_t arc_col = COLOR_ACCENT;
+    uint32_t digits_col = COLOR_TEXT;
+    uint32_t caption_col = COLOR_MUTED;
+    char caption[40] = "";
+
+    if (state == State::Alert) {
+        lv_label_set_text(_left_label, "+1 min");
+        lv_label_set_text(_right_label, "Stop");
+        primary_bg = COLOR_ALERT;
+        primary_fg = COLOR_ON_ALERT;
+        arc_col = COLOR_ALERT;
+        digits_col = COLOR_ALERT;
+        caption_col = COLOR_ALERT;
+        snprintf(caption, sizeof(caption), "Time's up");
+    } else {
+        lv_label_set_text(_left_label, LV_SYMBOL_CLOSE);
+        if (state == State::Paused) {
+            lv_label_set_text(_right_label, LV_SYMBOL_PLAY);
+            arc_col = COLOR_MUTED;
+            digits_col = COLOR_MUTED;
+            snprintf(caption, sizeof(caption), "Paused");
+        } else {
+            lv_label_set_text(_right_label, LV_SYMBOL_PAUSE);
+            char total[24];
+            format_clock(_duration_us.load() / 1000000, total, sizeof(total));
+            snprintf(caption, sizeof(caption), "of %s", total);
+        }
+    }
+    lv_obj_set_style_text_font(_left_label,
+                               state == State::Alert ? &lv_font_montserrat_22
+                                                     : &lv_font_montserrat_28,
+                               LV_PART_MAIN);
+    lv_obj_set_style_text_font(_right_label,
+                               state == State::Alert ? &lv_font_montserrat_22
+                                                     : &lv_font_montserrat_28,
+                               LV_PART_MAIN);
+    lv_obj_set_style_text_color(_left_label, lv_color_hex(COLOR_TEXT), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(_right_button, lv_color_hex(primary_bg), LV_PART_MAIN);
+    lv_obj_set_style_text_color(_right_label, lv_color_hex(primary_fg), LV_PART_MAIN);
+    if (_progress_arc != nullptr) {
+        lv_obj_set_style_arc_color(_progress_arc, lv_color_hex(arc_col), LV_PART_INDICATOR);
+        lv_obj_set_style_arc_opa(_progress_arc, LV_OPA_COVER, LV_PART_INDICATOR);
+    }
+    if (_countdown_label != nullptr) {
+        lv_obj_set_style_text_color(_countdown_label, lv_color_hex(digits_col), LV_PART_MAIN);
+        lv_obj_set_style_text_opa(_countdown_label, LV_OPA_COVER, LV_PART_MAIN);
+    }
+    if (_caption_label != nullptr) {
+        lv_label_set_text(_caption_label, caption);
+        lv_obj_set_style_text_color(_caption_label, lv_color_hex(caption_col), LV_PART_MAIN);
     }
 }
 
@@ -538,9 +657,11 @@ void Timer::startCountdown(int64_t duration_us)
 
 void Timer::stopCountdown()
 {
-    const bool was_running = _state.load() == State::Running;
+    const bool was_running = _state.load() == State::Running ||
+                             _state.load() == State::Paused;
     _deadline_us.store(0);
     _duration_us.store(0);
+    _paused_remaining_us.store(0);
     if (_state.load() != State::Alert) {
         _state.store(State::Idle);
     }
@@ -557,23 +678,26 @@ void Timer::updateRunningView()
     if (_countdown_label == nullptr) {
         return;
     }
-    /* The alert owns the arc and the digits: a full red arc and 00:00. Rebuilding
-     * them from the (now zero) deadline would erase that, so leave them alone. */
+    /* The alert owns the arc and the digits (full red arc, count-up). */
     if (_state.load() == State::Alert) {
+        updateAlertView();
         return;
     }
-    const int64_t deadline = _deadline_us.load();
     const int64_t duration = _duration_us.load();
-    const int64_t now = esp_timer_get_time();
-    int64_t remaining_us = deadline - now;
+    int64_t remaining_us;
+    if (_state.load() == State::Paused) {
+        remaining_us = _paused_remaining_us.load();
+    } else {
+        remaining_us = _deadline_us.load() - esp_timer_get_time();
+    }
     if (remaining_us < 0) {
         remaining_us = 0;
     }
     /* Round up: a 30 s timer should read 00:30 on the first frame, not 00:29. */
     const int64_t remaining_s = (remaining_us + 999999) / 1000000;
-    char text[16];
+    char text[32];
     format_clock(remaining_s, text, sizeof(text));
-    lv_label_set_text(_countdown_label, text);
+    setCountdownText(text);
 
     if (_progress_arc != nullptr && duration > 0) {
         int64_t value = remaining_us * 1000 / duration;
@@ -607,6 +731,14 @@ void Timer::tickTimerCb(lv_timer_t *timer)
 {
     auto *self = static_cast<Timer *>(lv_timer_get_user_data(timer));
     if (self == nullptr) {
+        return;
+    }
+    if (self->_state.load() == State::Alert) {
+        if (!self->_alert_quiet &&
+                esp_timer_get_time() - self->_alert_start_us >= ALERT_ATTENTION_US) {
+            self->quietAlert();
+        }
+        self->updateAlertView();
         return;
     }
     if (self->_state.load() != State::Running) {
@@ -673,27 +805,131 @@ void Timer::startEventCb(lv_event_t *event)
     self->startCountdown(total * 1000000LL);
 }
 
+void Timer::pauseCountdown()
+{
+    if (_state.load() != State::Running) {
+        return;
+    }
+    int64_t remaining = _deadline_us.load() - esp_timer_get_time();
+    if (remaining <= 0) {
+        enterAlert();
+        return;
+    }
+    _paused_remaining_us.store(remaining);
+    _state.store(State::Paused);
+    disarmTickTimer();
+    showRunning();
+    updateAlertHandler();
+    ESP_LOGI(TAG, "Timer paused: %lld ms left", static_cast<long long>(remaining / 1000));
+}
+
+void Timer::resumeCountdown()
+{
+    if (_state.load() != State::Paused) {
+        return;
+    }
+    _deadline_us.store(esp_timer_get_time() + _paused_remaining_us.load());
+    _paused_remaining_us.store(0);
+    _state.store(State::Running);
+    armTickTimer();
+    showRunning();
+    updateAlertHandler();
+    ESP_LOGI(TAG, "Timer resumed");
+}
+
+void Timer::leftButtonCb(lv_event_t *event)
+{
+    auto *self = static_cast<Timer *>(lv_event_get_user_data(event));
+    if (self == nullptr) {
+        return;
+    }
+    switch (self->_state.load()) {
+    case State::Alert:
+        /* +1 min: leave the alert and run a fresh one-minute countdown. */
+        self->exitAlert();
+        self->startCountdown(SNOOZE_S * 1000000LL);
+        break;
+    case State::Running:
+    case State::Paused:
+        self->stopCountdown();
+        self->showPresets();
+        break;
+    default:
+        break;
+    }
+}
+
+void Timer::rightButtonCb(lv_event_t *event)
+{
+    auto *self = static_cast<Timer *>(lv_event_get_user_data(event));
+    if (self == nullptr) {
+        return;
+    }
+    switch (self->_state.load()) {
+    case State::Alert:
+        self->exitAlert();
+        break;
+    case State::Running:
+        self->pauseCountdown();
+        break;
+    case State::Paused:
+        self->resumeCountdown();
+        break;
+    default:
+        break;
+    }
+}
+
 /* ---- end of countdown -------------------------------------------------- */
+
+void Timer::updateAlertView()
+{
+    if (_countdown_label == nullptr || _state.load() != State::Alert) {
+        return;
+    }
+    /* Count up from zero in red, like commercial watch timers: it shows how
+     * long ago the timer went off, and the once-a-second change of a label-sized
+     * area is all the motion the screen needs. */
+    int64_t over_s = (esp_timer_get_time() - _alert_start_us) / 1000000;
+    if (over_s < 0) {
+        over_s = 0;
+    }
+    if (over_s > MAX_DURATION_S) {
+        over_s = MAX_DURATION_S;
+    }
+    char clock[24];
+    format_clock(over_s, clock, sizeof(clock));
+    char text[32];
+    snprintf(text, sizeof(text), "-%s", clock);
+    setCountdownText(text);
+}
+
+void Timer::quietAlert()
+{
+    /* The attention window is over: stop holding the panel lit and stop the
+     * ring pulse, but keep the alert pending so the user still finds it (and
+     * how long ago it fired) the next time they look. */
+    _alert_quiet = true;
+    if (_blink_timer != nullptr) {
+        lv_timer_delete(_blink_timer);
+        _blink_timer = nullptr;
+    }
+    brookesia::system_status::clear_battery_ring_pulse();
+    brookesia::screen_wake::set_keep_awake(false);
+    ESP_LOGI(TAG, "Timer alert unattended for %lld s; letting the display sleep",
+             static_cast<long long>(ALERT_ATTENTION_US / 1000000));
+}
 
 void Timer::applyAlertVisuals()
 {
-    /* Restyle whatever widgets exist right now: a full red arc and 00:00.
-     * Nothing is created, so there is no overlay to route taps through and no
-     * second set of widgets to keep in sync. */
+    /* Restyle the run view in place: full red arc, "Time's up", a red
+     * count-up and Stop / +1 min. Nothing is created, so there is no overlay
+     * to route taps through. Styled once; it does not blink. */
     if (_running_view == nullptr) {
         return;
     }
     if (_progress_arc != nullptr) {
         lv_arc_set_value(_progress_arc, 1000);
-        lv_obj_set_style_arc_color(_progress_arc, lv_color_hex(COLOR_ALERT),
-                                   LV_PART_INDICATOR);
-        lv_obj_set_style_arc_opa(_progress_arc, LV_OPA_COVER, LV_PART_INDICATOR);
-    }
-    if (_countdown_label != nullptr) {
-        lv_label_set_text(_countdown_label, "00:00");
-        lv_obj_set_style_text_color(_countdown_label, lv_color_hex(COLOR_ALERT),
-                                    LV_PART_MAIN);
-        lv_obj_set_style_text_opa(_countdown_label, LV_OPA_COVER, LV_PART_MAIN);
     }
     if (_presets_view != nullptr) {
         lv_obj_add_flag(_presets_view, LV_OBJ_FLAG_HIDDEN);
@@ -702,16 +938,19 @@ void Timer::applyAlertVisuals()
         lv_obj_add_flag(_editor_view, LV_OBJ_FLAG_HIDDEN);
     }
     lv_obj_remove_flag(_running_view, LV_OBJ_FLAG_HIDDEN);
+    _last_text[0] = '\0';
+    syncControls();
+    updateAlertView();
 }
 
 void Timer::startAlertBlink()
 {
+    /* Only the battery ring pulses, and only while another app is in front
+     * (blinkTimerCb). Once the attention window has passed nothing pulses. */
+    if (_alert_quiet) {
+        return;
+    }
     _alert_lit = true;
-    /* Backgrounded, the ring is the only element still on screen, so it starts
-     * its lit half here. Foreground it stays steady: touching it repaints its
-     * 464 px square on the system layer, which LVGL flushes as ~39 strips of 12
-     * rows down the panel - a visible top-to-bottom wipe for an element that is
-     * only 3 px wide. See blinkTimerCb(). */
     if (!_foreground) {
         brookesia::system_status::set_battery_ring_pulse(false);
     }
@@ -731,18 +970,20 @@ void Timer::enterAlert()
     }
     _state.store(State::Alert);
     _deadline_us.store(0);
-    disarmTickTimer();
+    _paused_remaining_us.store(0);
+    _alert_start_us = esp_timer_get_time();
+    _alert_quiet = false;
+    /* The tick keeps running: it advances the count-up and ends the
+     * attention window. */
+    armTickTimer();
 
     if (_foreground) {
         applyAlertVisuals();
     }
-    /* Started in both cases: it is the pulse driver for the ring, which is the
-     * only thing on screen when another app is in front. The widget writes are
-     * null-guarded, so a backgrounded alert costs one style write per step. */
     startAlertBlink();
 
     /* Both calls matter: wake lights a dark panel, and keep_awake stops the
-     * idle path from dimming it again before the user dismisses. */
+     * idle path from dimming it again during the attention window. */
     brookesia::screen_wake::request_wake("timer");
     brookesia::screen_wake::set_keep_awake(true);
     updateAlertHandler();
@@ -756,39 +997,36 @@ void Timer::exitAlert()
         _blink_timer = nullptr;
     }
     brookesia::system_status::clear_battery_ring_pulse();
-    if (_progress_arc != nullptr) {
-        lv_obj_set_style_arc_color(_progress_arc, lv_color_hex(COLOR_ACCENT), LV_PART_INDICATOR);
-        lv_obj_set_style_arc_opa(_progress_arc, LV_OPA_COVER, LV_PART_INDICATOR);
-    }
-    if (_countdown_label != nullptr) {
-        lv_obj_set_style_text_color(_countdown_label, lv_color_hex(COLOR_TEXT), LV_PART_MAIN);
-        lv_obj_set_style_text_opa(_countdown_label, LV_OPA_COVER, LV_PART_MAIN);
-    }
-    if (_state.load() == State::Alert) {
+    const bool was_alert = _state.load() == State::Alert;
+    if (was_alert) {
         _state.store(State::Idle);
     }
+    _alert_quiet = false;
     _deadline_us.store(0);
     _duration_us.store(0);
+    disarmTickTimer();
     brookesia::screen_wake::set_keep_awake(false);
+    syncControls();
     updateAlertHandler();
     if (_foreground) {
         showPresets();
     }
-    ESP_LOGI(TAG, "Timer alert dismissed");
+    if (was_alert) {
+        ESP_LOGI(TAG, "Timer alert dismissed");
+    }
 }
 
 void Timer::updateAlertHandler()
 {
-    /* Only take the double tap while it means something: a running timer in
-     * front of the user, or a pending alert (which must be dismissible even if
-     * another app is in front, since the ring is all that is visible there).
-     * Anywhere else the gesture stays with the app. */
-    const State state = _state.load();
-    const bool want = (state == State::Alert) || (state == State::Running && _foreground);
+    /* The double tap only dismisses a pending alert, which must work from any
+     * app since the ring is all that is visible there. While counting, the
+     * on-screen Pause/Cancel buttons are the controls: a double tap there
+     * would race two button clicks (pause + resume) against a stop. */
+    const bool want = _state.load() == State::Alert;
     /* Always re-arm, even when the answer did not change: set_lit_double_tap_
-     * handler() also drops the pending half-pair, and a tap taken a moment
-     * before the countdown expired must not complete a pair on the first tap
-     * of the alert. */
+     * handler() also drops the pending half-pair, so a tap taken a moment
+     * before the countdown expired cannot complete a pair on the first tap of
+     * the alert. */
     _handler_installed = want;
     brookesia::screen_wake::set_lit_double_tap_handler(want ? &Timer::onDoubleTap : nullptr);
 }
@@ -798,14 +1036,8 @@ void Timer::onDoubleTap()
     if (_instance == nullptr) {
         return;
     }
-    const State state = _instance->_state.load();
-    if (state == State::Alert) {
+    if (_instance->_state.load() == State::Alert) {
         _instance->exitAlert();
-    } else if (state == State::Running) {
-        _instance->stopCountdown();
-        if (_instance->_foreground) {
-            _instance->showPresets();
-        }
     }
 }
 
@@ -815,52 +1047,30 @@ void Timer::blinkTimerCb(lv_timer_t *timer)
     if (self == nullptr) {
         return;
     }
-    /* Nothing to animate while the panel is dark, and repainting the 464 px
-     * ring for an invisible frame is pure battery. The phase resumes on wake. */
+    /* Nothing to animate while the panel is dark; the phase resumes on wake. */
     if (!brookesia::screen_wake::is_screen_on()) {
         return;
     }
-    /* Hold the pulse still while a finger is on the glass. Every step repaints
-     * the arc's 300 px box, and a repaint in flight is exactly what makes the
-     * touch read timer miss the press that would have completed a pair. It also
-     * keeps every element frozen together, so a tap never catches them
-     * mid-transition. */
+    /* In front, the timer view itself carries the alert and nothing pulses:
+     * the ring is a 464 px square on the system layer, and every change of it
+     * reaches the glass as ~39 sequential 12-row strips - a full-screen wipe
+     * for a 3 px stroke. Keep it steady and lit. */
+    if (self->_foreground) {
+        if (!self->_alert_lit) {
+            self->_alert_lit = true;
+            brookesia::system_status::set_battery_ring_pulse(false);
+        }
+        return;
+    }
+    /* Backgrounded, the ring is the only Timer element on screen, so it is the
+     * one thing that pulses. Hold still while a finger is down so a repaint in
+     * flight cannot cost the press that completes a dismissing double tap. */
     lv_indev_t *indev = lv_indev_active();
     if (indev != nullptr && lv_indev_get_state(indev) == LV_INDEV_STATE_PRESSED) {
         return;
     }
     self->_alert_lit = !self->_alert_lit;
-    const lv_opa_t opa = self->_alert_lit ? LV_OPA_COVER : ALERT_DIM_OPA;
-    /* Why the elements are split by view rather than pulsed all at once.
-     *
-     * The panel is a QSPI AMOLED with no usable tearing-effect pin and the
-     * adapter runs a single 12-row draw buffer in internal RAM (a PSRAM buffer
-     * is not usable: esp_lcd's SPI panel IO does not mark queued transfers with
-     * SPI_TRANS_DMA_USE_PSRAM, so every flush would need a temporary internal
-     * copy). One invalidated rectangle therefore reaches the glass as a series
-     * of 12-row strips written top to bottom, and the eye sees that as a wipe.
-     *
-     * The battery ring on the system layer is a 464 px square - nearly the
-     * whole panel - so pulsing it means 39 sequential strip writes and a
-     * full-screen wipe on every step, for a 3 px stroke. It is therefore not
-     * pulsed while the timer view is in front; it stays at full and the arc and
-     * the digits carry the alert. Backgrounded, the ring is the only thing
-     * still visible, so it is the one thing that pulses.
-     */
-    if (self->_foreground) {
-        /* Only the two elements that carry the alert dim, and each through a
-         * property that blends in place: arc_opa for the stroke and text_opa
-         * for the glyphs. Setting the label's own opacity would push it through
-         * an intermediate layer for no visible gain. */
-        if (self->_progress_arc != nullptr) {
-            lv_obj_set_style_arc_opa(self->_progress_arc, opa, LV_PART_INDICATOR);
-        }
-        if (self->_countdown_label != nullptr) {
-            lv_obj_set_style_text_opa(self->_countdown_label, opa, LV_PART_MAIN);
-        }
-    } else {
-        brookesia::system_status::set_battery_ring_pulse(!self->_alert_lit);
-    }
+    brookesia::system_status::set_battery_ring_pulse(!self->_alert_lit);
 }
 
 } // namespace esp_brookesia::apps

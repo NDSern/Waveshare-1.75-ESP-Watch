@@ -34,6 +34,7 @@ private:
         Idle,      /* presets visible, nothing counting */
         Editing,   /* manual rollers visible */
         Running,   /* countdown in progress */
+        Paused,    /* countdown frozen; _paused_remaining_us holds the rest */
         Alert,     /* countdown finished, dismissal pending */
     };
 
@@ -45,6 +46,12 @@ private:
     std::atomic<int64_t> _deadline_us{0};
     std::atomic<int64_t> _duration_us{0};
     std::atomic<State> _state{State::Idle};
+    std::atomic<int64_t> _paused_remaining_us{0};
+    /* When the countdown hit zero; the alert counts up from here. */
+    int64_t _alert_start_us = 0;
+    /* Set once the alert has held the panel lit for its attention window and
+     * let go of it (keep-awake released, ring pulse stopped). */
+    bool _alert_quiet = false;
 
     /* One LVGL timer drives both the countdown and the alert check, so the
      * whole thing runs on the LVGL task and never needs a cross-task lock.
@@ -70,8 +77,24 @@ private:
     lv_obj_t *_roller_min = nullptr;
     lv_obj_t *_roller_sec = nullptr;
     lv_obj_t *_start_button = nullptr;
+    /* Running/paused/alert controls: caption above the digits and two 72 px
+     * buttons below. Labels and colours follow the state (syncControls). */
+    lv_obj_t *_caption_label = nullptr;
+    lv_obj_t *_left_button = nullptr;
+    lv_obj_t *_left_label = nullptr;
+    lv_obj_t *_right_button = nullptr;
+    lv_obj_t *_right_label = nullptr;
+    char _last_text[32] = {};
 
     void buildUi();
+    void syncControls();
+    void setCountdownText(const char *text);
+    void pauseCountdown();
+    void resumeCountdown();
+    void updateAlertView();
+    void quietAlert();
+    static void leftButtonCb(lv_event_t *event);
+    static void rightButtonCb(lv_event_t *event);
     void destroyUi();
     void showPresets();
     void showEditor();
