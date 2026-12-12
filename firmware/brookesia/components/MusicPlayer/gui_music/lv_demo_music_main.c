@@ -173,8 +173,10 @@ lv_obj_t * lv_demo_music_main_create(lv_obj_t * parent, file_iterator_instance_t
     font_small = &lv_font_montserrat_22;
     font_large = &lv_font_montserrat_32;
 #else
-    font_small = &lv_font_montserrat_12;
-    font_large = &lv_font_montserrat_16;
+    /* 12/16 px was the upstream demo's size for a 320 px panel held at arm's
+     * length; on a wrist it was too small to read without squinting. */
+    font_small = &lv_font_montserrat_18;
+    font_large = &lv_font_montserrat_24;
 #endif
 
     /*Create the content of the music player*/
@@ -630,7 +632,13 @@ static lv_obj_t * create_title_box(lv_obj_t * parent)
     lv_obj_set_width(title_label, lv_pct(100));
     lv_label_set_long_mode(title_label, LV_LABEL_LONG_DOT);
     lv_label_set_text(title_label, has_tracks ? lv_demo_music_get_title(track_id) : "No tracks found");
+#if APP_DEMO_MUSIC_ROUND
+    /* One line on the round face: the box has a fixed slot above the send
+     * button, and the larger type would otherwise run into it. */
+    lv_obj_set_height(title_label, lv_font_get_line_height(font_large) + 4);
+#else
     lv_obj_set_height(title_label, lv_font_get_line_height(font_large) * 3 / 2);
+#endif
 
     artist_label = lv_label_create(cont);
     lv_obj_set_style_text_font(artist_label, font_small, 0);
@@ -647,6 +655,11 @@ static lv_obj_t * create_title_box(lv_obj_t * parent)
     lv_obj_set_width(genre_label, lv_pct(100));
     lv_label_set_long_mode(genre_label, LV_LABEL_LONG_DOT);
     lv_label_set_text(genre_label, has_tracks ? lv_demo_music_get_genre(track_id) : "");
+#if APP_DEMO_MUSIC_ROUND
+    /* Recordings have no genre, so this line only ever read "Unknown Genre".
+     * Hidden on the round face to give the title and artist room to grow. */
+    lv_obj_add_flag(genre_label, LV_OBJ_FLAG_HIDDEN);
+#endif
 
     return cont;
 }
@@ -664,7 +677,7 @@ static lv_obj_t * create_icon_box(lv_obj_t * parent)
      * and no state. Three are gone; the row is now a single real control: send
      * the selected recording to the phone over BLE. */
     lv_obj_t * btn = lv_button_create(cont);
-    lv_obj_set_size(btn, 170, 34);
+    lv_obj_set_size(btn, 200, 40);
     lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(btn, UI_CARD, 0);
     lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);

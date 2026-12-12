@@ -69,8 +69,8 @@ lv_obj_t * lv_demo_music_list_create(lv_obj_t * parent)
     font_small = &lv_font_montserrat_16;
     font_medium = &lv_font_montserrat_22;
 #else
-    font_small = &lv_font_montserrat_12;
-    font_medium = &lv_font_montserrat_16;
+    font_small = &lv_font_montserrat_16;
+    font_medium = &lv_font_montserrat_20;
 #endif
 
     lv_style_init(&style_scrollbar);
@@ -84,7 +84,7 @@ lv_obj_t * lv_demo_music_list_create(lv_obj_t * parent)
 #if APP_DEMO_MUSIC_LARGE
     static const int32_t grid_rows[] = {35,  30, LV_GRID_TEMPLATE_LAST};
 #else
-    static const int32_t grid_rows[] = {22,  17, LV_GRID_TEMPLATE_LAST};
+    static const int32_t grid_rows[] = {26,  20, LV_GRID_TEMPLATE_LAST};
 #endif
     lv_style_init(&style_btn);
     lv_style_set_bg_opa(&style_btn, LV_OPA_TRANSP);
@@ -205,7 +205,7 @@ static lv_obj_t * add_list_button(lv_obj_t * parent, uint32_t track_id)
 #if APP_DEMO_MUSIC_LARGE
     lv_obj_set_size(btn, lv_pct(100), 110);
 #else
-    lv_obj_set_size(btn, lv_pct(100), 60);
+    lv_obj_set_size(btn, lv_pct(100), 64);
 #endif
 
     lv_obj_add_style(btn, &style_btn, 0);

@@ -54,7 +54,7 @@ extern "C" {
 #define APP_DEMO_MUSIC_ROUND_ICONS_Y        90
 #define APP_DEMO_MUSIC_ROUND_CONTROLS_Y     299
 #define APP_DEMO_MUSIC_ROUND_HANDLE_WIDTH   160
-#define APP_DEMO_MUSIC_ROUND_HANDLE_Y       416
+#define APP_DEMO_MUSIC_ROUND_HANDLE_Y       410
 
 /**********************
  *      TYPEDEFS

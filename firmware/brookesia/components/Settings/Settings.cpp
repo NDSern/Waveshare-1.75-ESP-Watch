@@ -125,6 +125,12 @@ namespace esp_brookesia::apps
 
         settings_ui::add_section(list1, "More", style_list_text);
         add_button_with_arrow(&info, "About");
+
+        /* Coming back from a page lands where the list was, not at the top. */
+        if (root_scroll_y > 0) {
+            lv_obj_update_layout(list1);
+            lv_obj_scroll_to_y(list1, root_scroll_y, LV_ANIM_OFF);
+        }
     }
 
     void Settings::destroy_settings_ui()
@@ -144,10 +150,14 @@ namespace esp_brookesia::apps
         lv_obj_add_style(btn, &style_list_btn, LV_PART_MAIN);
         lv_obj_add_style(btn, &style_list_btn_pressed, LV_STATE_PRESSED);
         settings_ui::use_ellipsis_for_button_label(btn);
+        settings_ui::tile_symbol_icon(btn);
         lv_obj_add_event_cb(btn, event_handler_cb, LV_EVENT_CLICKED, this);
 
         lv_obj_t *arrow_img = lv_image_create(btn);
         lv_image_set_src(arrow_img, &arrow);
+        /* A quiet chevron: the row is the target, the arrow only a hint. */
+        lv_obj_set_style_image_recolor(arrow_img, lv_color_hex(settings_ui::COLOR_SECONDARY_TEXT), LV_PART_MAIN);
+        lv_obj_set_style_image_recolor_opa(arrow_img, LV_OPA_COVER, LV_PART_MAIN);
     }
 
     void Settings::event_handler_cb(lv_event_t *e)
@@ -215,6 +225,7 @@ namespace esp_brookesia::apps
 
     void Settings::open_page(const char *page_name)
     {
+        root_scroll_y = (list1 != nullptr) ? lv_obj_get_scroll_y(list1) : 0;
         destroy_settings_ui();
 
         if (strcmp(page_name, "WLAN") == 0)
@@ -297,6 +308,7 @@ namespace esp_brookesia::apps
     void Settings::showRootPage()
     {
         close_active_page();
+        settings_ui::set_next_page_enter(settings_ui::PAGE_ENTER_BACK);
         create_settings_ui();
     }
 
@@ -306,6 +318,9 @@ namespace esp_brookesia::apps
         active_page = ActivePage::None;
         if (page_root == nullptr)
         {
+            /* Opening the app already has the screen change fade; no slide. */
+            root_scroll_y = 0;
+            settings_ui::set_next_page_enter(0);
             create_settings_ui();
         }
         return true;
