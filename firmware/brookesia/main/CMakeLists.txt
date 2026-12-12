@@ -32,6 +32,7 @@ idf_component_register(
     SRCS
         "main.cpp"
         "display_perf_monitor.cpp"
+        "ui_motion_boost.cpp"
     INCLUDE_DIRS "."
     REQUIRES ${BROOKESIA_UI_REQUIRES}
 )

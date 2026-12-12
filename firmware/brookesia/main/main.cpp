@@ -37,6 +37,7 @@
 #include "bsp_board_extra.h"
 #include "chat_history.h"
 #include "display_perf_monitor.hpp"
+#include "ui_motion_boost.hpp"
 #include "esp_brookesia_app_squareline_demo.hpp"
 
 #include "motion_service.hpp"
@@ -721,6 +722,8 @@ void on_screen_state(bool on)
     /* Slow advertising while dark. Independent of the UI objects below, so it
      * runs first and unconditionally. */
     ble_time_svc_set_screen_on(on);
+    /* Drops the animation boost (240 MHz, 16 ms timers) as the panel goes dark. */
+    ui_motion_boost_set_screen_on(on);
     if (g_phone == nullptr) {
         return;
     }
@@ -1162,6 +1165,14 @@ extern "C" void app_main(void)
     }
 
     BootLoadingFailureGuard boot_failure_guard(boot_loading, display);
+
+    /* Full clock and ~60 Hz timers while a finger or an animation moves the UI,
+     * the 80 MHz sleeping default otherwise. Creates an LVGL timer and a
+     * display event, so it runs under the LVGL lock. */
+    {
+        LvLockGuard gui_guard;
+        ui_motion_boost_start(display);
+    }
 
 #if CONFIG_BROOKESIA_DISPLAY_PERF_LOG
     const esp_err_t perf_result = display_perf_monitor_start(display);

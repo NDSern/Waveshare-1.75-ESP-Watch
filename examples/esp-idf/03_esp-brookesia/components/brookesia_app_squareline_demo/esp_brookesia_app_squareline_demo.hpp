@@ -143,14 +143,36 @@ private:
      * without it only the pointers are dropped (close: the core deletes them). */
     void drop_notification_widgets(bool delete_objects);
     void relayout_notifications(void);
-    void sync_compact(void);
     void update_notif_count(void);
     void remove_record_at(size_t index);
     void render_model(void);
     void rebuild_cards(void);
-    lv_obj_t *build_notification_card(const char *app, const char *title,
-                                      const char *text, const uint8_t *icon);
+    struct NotifRecord;
+    lv_obj_t *build_notification_card(const NotifRecord &rec);
     void dismiss_card(lv_obj_t *card);
+    /* Takes a card out of _notif_cards (and out of any drag/open state)
+     * without deleting it, so it can animate out first. */
+    lv_obj_t *detach_card(size_t at);
+    /* Folds a detached card away (fading it if asked) and deletes it. */
+    void retire_card(lv_obj_t *card, bool fade);
+    /* Rebuilds one card in place after a phone-side edit. */
+    void replace_card(size_t at);
+    void enter_card(lv_obj_t *card);
+    void set_card_expanded(lv_obj_t *card, bool expanded);
+    void refresh_card_ages(void);
+
+    /* ---- list open/close transition ---- */
+    enum class ListPhase : uint8_t { NONE, OUT, IN };
+    bool can_animate(void) const;
+    void stop_transition(bool reset_styles);
+    void transition_list(bool show);
+    /* Puts the face in list or clock layout at once (no motion). */
+    void apply_list_state(bool show);
+    void fade_layout(bool compact, bool in);
+    /* The objects that make up one layout; out must hold 8. */
+    size_t layout_objects(bool compact, lv_obj_t **out) const;
+    static void on_fade_out_done(lv_anim_t *anim);
+    static void on_fade_in_done(lv_anim_t *anim);
 
     static void on_card_pressed(lv_event_t *event);
     static void on_card_pressing(lv_event_t *event);
@@ -189,6 +211,8 @@ private:
         char text[160] = {};
         uint8_t icon[NOTIF_ICON_PX * NOTIF_ICON_PX / 8] = {};
         bool has_icon = false;
+        /* lv_tick when it arrived or last changed, for the "4m" age. */
+        uint32_t posted_ms = 0;
     };
     NotifRecord _notif_records[NOTIF_MAX];
     /* Cards the model holds. Kept separate from the widget count so the model can
@@ -202,6 +226,10 @@ private:
     lv_obj_t *_notif_badge_label = nullptr;
     /* List visibility is a user/short-look choice, not "any card exists". */
     bool _list_open = false;
+    /* What the screen is showing (or moving to): the list, or the clock.
+     * Trails _list_open while a transition runs. */
+    bool _list_shown = false;
+    ListPhase _phase = ListPhase::NONE;
     /* lv_tick of the last touch in the list, for the idle auto-close. */
     uint32_t _list_touch_ms = 0;
     uint32_t _list_idle_ms = 0;
