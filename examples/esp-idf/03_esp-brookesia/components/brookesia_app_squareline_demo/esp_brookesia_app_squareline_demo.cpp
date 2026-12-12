@@ -321,6 +321,13 @@ static void update_status(lv_obj_t *label, lv_obj_t *runtime, lv_obj_t *wifi,
     }
 }
 
+/* The face's 1 s tick. Registered with screen_wake as a dark timer, so it runs
+ * once a minute while the panel is off instead of every second. Cleared in
+ * close() before the resource recycler deletes it. */
+static lv_timer_t *s_face_tick_timer = nullptr;
+constexpr uint32_t FACE_TICK_LIT_MS = 1000;
+constexpr uint32_t FACE_TICK_DARK_MS = 60000;
+
 static void face_tick_cb(lv_timer_t *timer)
 {
     if (timer == nullptr) {
@@ -331,18 +338,12 @@ static void face_tick_cb(lv_timer_t *timer)
         return;
     }
     /* The panel is off. Updating labels here would only dirty the display so
-     * the LVGL pipeline renders frames into a panel nobody can see, which was
-     * the 4% "swdraw" that never dropped while the screen was dark. Render once
-     * on the transition back to lit instead. */
-    const bool lit = brookesia::screen_wake::is_screen_on();
-    static bool was_lit = true;
-    if (!lit) {
-        was_lit = false;
+     * the LVGL pipeline renders frames into a panel nobody can see. A gesture
+     * wake calls refresh() itself before the wake frame is drawn, and refresh()
+     * only marks the labels that changed, so the old full-screen invalidate on
+     * the first lit tick (a whole extra frame on every wake) is gone. */
+    if (!brookesia::screen_wake::is_screen_on()) {
         return;
-    }
-    if (!was_lit) {
-        was_lit = true;
-        lv_obj_invalidate(lv_screen_active());
     }
     self->refresh();
 }
@@ -572,7 +573,10 @@ void SquarelineDemo::on_ble_switch(lv_event_t *event)
 void SquarelineDemo::on_brightness_slider(lv_event_t *event)
 {
     auto *slider = static_cast<lv_obj_t *>(lv_event_get_target(event));
-    bsp_display_brightness_set(static_cast<int>(lv_slider_get_value(slider)));
+    /* Through screen_wake, so the dim and wake fades use the new level and it
+     * is kept across reboots. Setting the panel directly was overwritten by the
+     * next dim and wake. */
+    brookesia::screen_wake::set_user_brightness(static_cast<int>(lv_slider_get_value(slider)));
 }
 
 void SquarelineDemo::on_navwatch_click(lv_event_t *event)
@@ -635,7 +639,7 @@ void SquarelineDemo::build_quick_settings(lv_obj_t *screen)
      * or above that, so a slider able to reach 5 would be silently overwritten
      * with the previous setting on the first dim -> lit cycle. */
     lv_slider_set_range(_brightness_slider, 20, 100);
-    lv_slider_set_value(_brightness_slider, bsp_display_brightness_get(), LV_ANIM_OFF);
+    lv_slider_set_value(_brightness_slider, brookesia::screen_wake::user_brightness(), LV_ANIM_OFF);
     lv_obj_set_style_bg_color(_brightness_slider, lv_color_hex(0x2C2C2E), LV_PART_MAIN);
     lv_obj_set_style_bg_color(_brightness_slider, lv_color_hex(ACCENT), LV_PART_INDICATOR);
     lv_obj_set_style_bg_color(_brightness_slider, lv_color_white(), LV_PART_KNOB);
@@ -678,7 +682,7 @@ void SquarelineDemo::show_quick_settings(void)
     }
     refresh_overlays();
     if (_brightness_slider != nullptr) {
-        lv_slider_set_value(_brightness_slider, bsp_display_brightness_get(), LV_ANIM_OFF);
+        lv_slider_set_value(_brightness_slider, brookesia::screen_wake::user_brightness(), LV_ANIM_OFF);
     }
     const bool was_hidden = lv_obj_has_flag(_qs_panel, LV_OBJ_FLAG_HIDDEN);
     _qs_closing = false;
@@ -862,7 +866,13 @@ bool SquarelineDemo::run(void)
 
     refresh();
     // Recorded by the core's resource recycler: deleted automatically on close.
-    lv_timer_create(face_tick_cb, 1000, this);
+    if (s_face_tick_timer != nullptr) {
+        brookesia::screen_wake::clear_dark_timer(s_face_tick_timer);
+    }
+    s_face_tick_timer = lv_timer_create(face_tick_cb, FACE_TICK_LIT_MS, this);
+    if (s_face_tick_timer != nullptr) {
+        brookesia::screen_wake::set_dark_timer(s_face_tick_timer, FACE_TICK_LIT_MS, FACE_TICK_DARK_MS);
+    }
 
     return true;
 }
@@ -2258,6 +2268,12 @@ bool SquarelineDemo::resume(void)
 
 bool SquarelineDemo::close(void)
 {
+    /* The recycler deletes the tick timer after this; screen_wake must not
+     * keep a pointer to it. */
+    if (s_face_tick_timer != nullptr) {
+        brookesia::screen_wake::clear_dark_timer(s_face_tick_timer);
+        s_face_tick_timer = nullptr;
+    }
     /* On close the core deletes the screen and everything on it, sometimes only
      * after the screen is unloaded, so the widgets must not be deleted here. The
      * pointers are dropped so a notification arriving before the next run() only

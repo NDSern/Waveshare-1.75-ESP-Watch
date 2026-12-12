@@ -696,23 +696,51 @@ bool open_app_by_name(const char *name)
 
 void on_gesture_wake()
 {
+    /* Returning to the face closes every other app. While music is playing or
+     * a recording is running that would stop it, so the wake just lights the
+     * app that is doing the work instead. */
+    if (power_mode_background_active() && g_phone != nullptr) {
+        auto *active = g_phone->getManager().getActiveApp();
+        if (active != nullptr && active->getId() != g_watch_face_id) {
+            return;
+        }
+    }
     (void)show_watch_face();
+    /* The face skips its updates while dark; bring the time and date up to
+     * date now, so the frame rendered before the panel lights is current. */
+    auto *face = esp_brookesia::apps::SquarelineDemo::requestInstance();
+    if (face != nullptr) {
+        face->refresh();
+    }
 }
 
-/* The idle timeout may only dim the panel when the watch face is what is on
- * screen. An app in the foreground is the user's intent, and every loading
- * state in this firmware (Wi-Fi association in Settings, tile swaps, app
- * installs) lives inside an app, so this also covers "do not dim while
- * something is loading" without a second mechanism. Home restores the timeout
- * because returning to the face stops every other app. */
+/* Apps used to keep the panel lit for as long as they were in front, so an app
+ * left open drained the battery until home was pressed. They now get a longer
+ * timeout than the face instead of none. Apps that really need the screen
+ * (navigation, a running timer, file transfers) hold keep_awake, which skips
+ * this predicate entirely. Loading states (Wi-Fi association, installs) finish
+ * well inside the app timeout. */
+constexpr uint32_t APP_IDLE_TIMEOUT_MS = CONFIG_WATCH_APP_SCREEN_TIMEOUT_S * 1000U;
+
 bool idle_dim_allowed()
 {
     if (g_phone == nullptr) {
         return true;
     }
     auto *active = g_phone->getManager().getActiveApp();
-    return active == nullptr || active->getId() == g_watch_face_id;
+    if (active == nullptr || active->getId() == g_watch_face_id) {
+        return true;
+    }
+    uint32_t timeout = APP_IDLE_TIMEOUT_MS;
+    const uint32_t face_timeout = brookesia::screen_wake::idle_timeout_ms();
+    if (face_timeout > timeout) {
+        timeout = face_timeout;
+    }
+    lv_display_t *display = lv_display_get_default();
+    return display == nullptr || lv_display_get_inactive_time(display) >= timeout;
 }
+
+void update_app_demand();
 
 /* The Brookesia gesture detector polls touch every 20 ms and reads the panel on
  * every run: 50 wakeups a second, plus 50 I2C transactions, while the screen is
@@ -725,6 +753,8 @@ void on_screen_state(bool on)
     ble_time_svc_set_screen_on(on);
     /* Drops the animation boost (240 MHz, 16 ms timers) as the panel goes dark. */
     ui_motion_boost_set_screen_on(on);
+    /* A demanding app only needs 240 MHz while it is drawing. */
+    update_app_demand();
     if (g_phone == nullptr) {
         return;
     }
@@ -1115,13 +1145,15 @@ void poll_wifi_provision_status(lv_timer_t *)
     }
 }
 
-/* Apps that need real throughput. Everything else keeps the sleeping default
- * (80 MHz + light sleep). Kept in one place so the policy is visible and the
- * app code stays untouched. */
+/* Apps that need real throughput while they are on screen. Everything else
+ * keeps the sleeping default (80 MHz + light sleep). MusicPlayer and Recorder
+ * are no longer on this list: they claim power_mode_background() themselves,
+ * only while audio is actually playing or a recording is running, instead of
+ * for as long as they are in front. */
 bool is_demanding_app(const char *name)
 {
     static const char *const demanding[] = {
-        "NavWatch", "MusicPlayer", "Recorder", "SpecAnalyzer",
+        "NavWatch", "SpecAnalyzer",
     };
     if (name == nullptr) {
         return false;
@@ -1219,12 +1251,24 @@ void poll_active_app(lv_timer_t *)
         }
     }
     power_log_note_active_app(name);
+    update_app_demand();
+}
 
-    /* Demand-driven power: a heavy app holds the CPU at 240 MHz and keeps light
-     * sleep off while it is in front, then everything returns to the sleeping
-     * default. Only on change, so the reference count stays balanced. */
+/* Demand-driven power: a heavy app holds the CPU at 240 MHz and keeps light
+ * sleep off while it is in front and the panel is lit, then everything returns
+ * to the sleeping default. Dark, nothing is drawn, so the demand is dropped.
+ * Only on change, so the reference count stays balanced. */
+void update_app_demand()
+{
+    const char *name = nullptr;
+    if (g_phone != nullptr) {
+        auto *active = g_phone->getManager().getActiveApp();
+        if (active != nullptr) {
+            name = active->getName();
+        }
+    }
     static bool demanding = false;
-    const bool want = is_demanding_app(name);
+    const bool want = is_demanding_app(name) && brookesia::screen_wake::is_screen_on();
     if (want != demanding) {
         demanding = want;
         power_mode_demanding(want);

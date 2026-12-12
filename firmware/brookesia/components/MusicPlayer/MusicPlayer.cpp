@@ -18,6 +18,7 @@
 #include "gui_music/lv_demo_music.h"
 #include "gui_music/lv_demo_music_main.h"
 #include "lvgl.h"
+#include "screen_wake.hpp"
 
 #ifdef ESP_UTILS_LOG_TAG
 #undef ESP_UTILS_LOG_TAG
@@ -458,6 +459,10 @@ bool MusicPlayer::run(void)
     log_memory("Before music UI", track_count);
     lv_demo_music(lv_screen_active(), _file_iterator);
     _demo_created = true;
+    /* Pause the spectrum animation while the panel is dark (audio keeps
+     * playing). */
+    lv_demo_music_set_screen_on(brookesia::screen_wake::is_screen_on());
+    brookesia::screen_wake::add_screen_state_listener(lv_demo_music_set_screen_on);
     log_memory("After music UI", track_count);
     return true;
 }
@@ -489,6 +494,7 @@ bool MusicPlayer::close(void)
      * Brookesia's subsequent resource cleanup is live-object aware, so this
      * targeted cleanup is idempotent and avoids the reference demo's global
      * lv_anim_del(NULL, NULL) side effect. */
+    brookesia::screen_wake::remove_screen_state_listener(lv_demo_music_set_screen_on);
     if (_demo_created) {
         lv_demo_music_close();
         _demo_created = false;

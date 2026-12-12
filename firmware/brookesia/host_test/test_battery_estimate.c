@@ -113,6 +113,39 @@ int main(void)
         CHECK(minutes <= 10080);
     }
 
+    /* Slow dark drain: 1 % every 2 h for 6 h, fed every 30 s like the monitor.
+     * The 32 min short window sees at most one step, so only the long window
+     * gives a rate: 77 % left at 3 % per 6 h is about 9240 min (capped at a
+     * week, which it stays under). */
+    battery_estimate_reset(&est);
+    tick = 1000;
+    for (uint32_t t = 0; t <= 21600; t += 30) {
+        battery_estimate_update(&est, tick + t, 80 - (int)(t / 7200), false, true);
+    }
+    CHECK(battery_estimate_minutes(&est, &minutes) == BATTERY_ESTIMATE_OK);
+    CHECK(minutes >= 9000 && minutes <= 9500);
+
+    /* A lit burst at the end of a long, slow window must not swing the
+     * estimate to the burst's rate: 2 % over 4 h, then 2 % in 10 min. The
+     * long window (4 % over ~4.2 h, 76 % left) wins: about 4800 min, where the
+     * short window alone would say about 400. */
+    battery_estimate_reset(&est);
+    tick = 1000;
+    for (uint32_t t = 0; t <= 14400; t += 30) {
+        battery_estimate_update(&est, tick + t, 80 - (int)(t / 7200), false, true);
+    }
+    for (uint32_t t = 14430; t <= 15000; t += 30) {
+        const int pct = (t < 14700) ? 77 : 76;
+        battery_estimate_update(&est, tick + t, pct, false, true);
+    }
+    CHECK(battery_estimate_minutes(&est, &minutes) == BATTERY_ESTIMATE_OK);
+    CHECK(minutes >= 4000 && minutes <= 5500);
+
+    /* The long window resets with the short one when charging starts. */
+    battery_estimate_update(&est, tick + 15030, 76, true, true);
+    battery_estimate_update(&est, tick + 15060, 76, false, true);
+    CHECK(battery_estimate_minutes(&est, &minutes) == BATTERY_ESTIMATE_WARMING);
+
     if (failures == 0) {
         printf("test_battery_estimate: all tests passed\n");
         return 0;

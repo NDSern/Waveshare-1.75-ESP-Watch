@@ -25,6 +25,12 @@
 #include "lvgl.h"
 #include "nvs.h"
 #include "screen_wake.hpp"
+#include "sdkconfig.h"
+
+#ifndef CONFIG_WATCH_PMU_POLL_DARK_S
+#define CONFIG_WATCH_PMU_POLL_DARK_S 15
+#endif
+static constexpr uint32_t DARK_POLL_MS = CONFIG_WATCH_PMU_POLL_DARK_S * 1000U;
 
 namespace brookesia::system_status {
 
@@ -782,7 +788,7 @@ private:
 
             updateStatusBar(next);
             if (_running.load()) {
-                vTaskDelay(pdMS_TO_TICKS(_refresh_period_ms));
+                waitForNextPoll();
             }
         }
 
@@ -790,6 +796,24 @@ private:
         _status_bar = nullptr;
         _task.store(nullptr);
         vTaskDelete(nullptr);
+    }
+
+    /* Lit: the normal refresh period. Dark: nothing shows the battery, so the
+     * PMU and radio reads drop to every CONFIG_WATCH_PMU_POLL_DARK_S seconds.
+     * The wait is sliced so a wake gets fresh figures within a second. The
+     * 30 s battery estimate sampler is unaffected at the default of 15 s. */
+    void waitForNextPoll()
+    {
+        if (DARK_POLL_MS <= _refresh_period_ms || brookesia::screen_wake::is_screen_on()) {
+            vTaskDelay(pdMS_TO_TICKS(_refresh_period_ms));
+            return;
+        }
+        uint32_t waited = 0;
+        while (waited < DARK_POLL_MS && _running.load() &&
+                !brookesia::screen_wake::is_screen_on()) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            waited += 1000;
+        }
     }
 
     esp_err_t ensureWifiStackInitialized() const

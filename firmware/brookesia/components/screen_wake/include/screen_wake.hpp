@@ -20,9 +20,16 @@
  * over a fraction of a second, and an idle timeout first dims the panel for a
  * few seconds (a touch brings it back) before fading it out and gating it.
  *
- * Sleep In / Deep Standby were rejected deliberately: the BSP init sequence
- * carries 1200 ms of delays (0x2B and 0x11) and writes brightness 0xFF before
- * them, so every wake would cost ~1.4 s and flash the panel white.
+ * Sleep In is used only after a longer dark spell (CONFIG_WATCH_PANEL_SLEEP):
+ * the first glances after the screen goes dark stay instant on DISPOFF, and a
+ * wake after Sleep In sends Sleep Out alone, with a short settle time, rather
+ * than the BSP's full init sequence (which carries 1200 ms of delays and writes
+ * brightness 0xFF). Deep Standby is still not used.
+ *
+ * While dark the monitor ticks slowly (CONFIG_WATCH_DARK_SLOW_TICK) and the
+ * touch controller's interrupt tells it that a tap happened in between; it then
+ * samples fast for about a second to catch the second tap. Rendering is paused
+ * while dark and done once, before the panel lights, on every wake.
  *
  * While dark the touch read callback is wrapped: presses are consumed for
  * double-tap detection and reported as released downwards, so the app tree and
@@ -51,6 +58,23 @@ esp_err_t start(lv_display_t *display, esp_lcd_panel_handle_t panel);
 
 // Skips the idle timeout while true (for apps that need the screen lit).
 void set_keep_awake(bool keep_awake);
+
+// The wearer's brightness, 20-100. Applies now (within any cap) and is saved
+// to NVS the next time the panel goes dark, so a slider drag is one flash
+// write. Use this instead of bsp_display_brightness_set() for user settings.
+void set_user_brightness(int pct);
+int user_brightness(void);
+
+// Lit time after the last touch before the dim starts, on the clock face.
+// Saved to NVS. Apps get a longer timeout through the idle predicate.
+void set_idle_timeout_ms(uint32_t timeout_ms);
+uint32_t idle_timeout_ms(void);
+
+// Extra dark/lit listeners, called after the screen state handler, on the LVGL
+// task. For apps that animate and should stop while nobody can see them.
+// Up to four; adding the same function twice is a no-op.
+void add_screen_state_listener(void (*listener)(bool on));
+void remove_screen_state_listener(void (*listener)(bool on));
 
 // Runs before a double-tap or shake wake lights the panel, on the LVGL task.
 // Use it to make the clock face the visible screen for every gesture wake.
@@ -87,10 +111,10 @@ void set_lit_double_tap_handler(void (*handler)());
 
 // Decides whether the idle timeout may darken the panel. Called on the LVGL
 // task, only when the timeout has already elapsed, and only if keep_awake is
-// false. Return false to stay lit. main.cpp uses it to keep the screen on while
-// an app is in the foreground: an app is something the user is doing, and
-// loading states (Wi-Fi association, tile swaps, installs) all live inside one.
-// A null predicate means the timeout always applies.
+// false. Return false to stay lit (it is asked again on later ticks). main.cpp
+// uses it to give apps a longer timeout than the clock face. It is not asked
+// after a notification wake the wearer has not touched. A null predicate means
+// the timeout always applies.
 void set_idle_dim_predicate(bool (*predicate)());
 
 bool is_screen_on(void);

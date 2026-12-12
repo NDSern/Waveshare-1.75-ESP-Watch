@@ -7,6 +7,7 @@ idf_component_register(
     SRCS  ${PROJ_SRCS_C} ${PROJ_SRCS_CPP}
     INCLUDE_DIRS ${PROJ_SRC}
     REQUIRES brookesia_core esp32_s3_touch_amoled_1_75 driver bsp_extra storage_service ble_time_svc
+             power_mode screen_wake
 )
 
 set_source_files_properties(

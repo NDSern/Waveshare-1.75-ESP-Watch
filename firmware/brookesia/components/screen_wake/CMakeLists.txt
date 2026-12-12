@@ -8,4 +8,9 @@ idf_component_register(
         motion_service
         esp_lcd
         driver
+    PRIV_REQUIRES
+        espressif__esp_lvgl_adapter
+        esp_timer
+        freertos
+        nvs_flash
 )

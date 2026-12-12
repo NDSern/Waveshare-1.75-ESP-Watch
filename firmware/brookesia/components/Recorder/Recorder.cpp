@@ -21,6 +21,7 @@
 #include "esp_timer.h"
 #include "storage_service.h"
 #include "screen_wake.hpp"
+#include "power_mode.h"
 
 #ifdef ESP_UTILS_LOG_TAG
 #undef ESP_UTILS_LOG_TAG
@@ -300,6 +301,9 @@ bool Recorder::run()
     lv_obj_align(_path_label, LV_ALIGN_BOTTOM_MID, 0, -42);
 
     _ui_timer = lv_timer_create(uiTimer, 100, this);
+    /* Nothing is drawn while dark; the level meter and clock only need to be
+     * right when the panel lights, so the 100 ms tick drops to 2 s. */
+    brookesia::screen_wake::set_dark_timer(_ui_timer, 100, 2000);
     updateUi();
     return _ui_timer != nullptr;
 }
@@ -337,6 +341,7 @@ bool Recorder::resume()
 void Recorder::destroyUi()
 {
     if (_ui_timer) {
+        brookesia::screen_wake::clear_dark_timer(_ui_timer);
         lv_timer_del(_ui_timer);
         _ui_timer = nullptr;
     }
@@ -562,6 +567,10 @@ void Recorder::recordTask(void *arg)
 {
     auto *self = static_cast<Recorder *>(arg);
     (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    /* Keeps the CPU at full speed and out of light sleep for the whole capture
+     * and save, even with the screen dark. Before, this came from the app
+     * being in front, which held it whether or not anything was recording. */
+    power_mode_background(true);
     storage_service_lease_t lease = {};
     FILE *file = nullptr;
     char final_path[sizeof(self->_last_path)] = {};
@@ -730,6 +739,7 @@ void Recorder::recordTask(void *arg)
     self->_peak.store(0);
     self->_state.store(result == ESP_OK ? State::Saved : State::Error);
     self->_record_task.store(nullptr);
+    power_mode_background(false);
     self->_worker_stopped.store(true);
     vTaskDelete(nullptr);
 }

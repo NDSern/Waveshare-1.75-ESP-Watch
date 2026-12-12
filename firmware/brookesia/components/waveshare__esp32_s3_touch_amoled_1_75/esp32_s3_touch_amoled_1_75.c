@@ -660,6 +660,19 @@ int bsp_display_brightness_get(void)
     return brightness * 100 / 255;
 }
 
+esp_err_t bsp_display_panel_sleep(bool sleep)
+{
+    if (io_handle == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* Same QSPI command framing as the brightness write: opcode 0x02 in the top
+     * byte, the DCS command in the middle. 0x10 = Sleep In, 0x11 = Sleep Out. */
+    uint32_t lcd_cmd = sleep ? 0x10 : 0x11;
+    lcd_cmd <<= 8;
+    lcd_cmd |= 0x02 << 24;
+    return esp_lcd_panel_io_tx_param(io_handle, lcd_cmd, NULL, 0);
+}
+
 esp_err_t bsp_display_backlight_off(void)
 {
     ESP_LOGI(TAG, "Backlight off");

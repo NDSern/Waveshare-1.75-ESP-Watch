@@ -20,6 +20,8 @@
 
 #include <esp_err.h>
 
+#include <cstdint>
+
 namespace brookesia::motion_service {
 
 // Initializes the shared IMU and leaves it in the low-power idle profile.
@@ -42,5 +44,23 @@ esp_err_t read_accel_g(float *x, float *y, float *z);
 
 // Angular velocity in degrees per second.
 esp_err_t read_gyro_dps(float *x, float *y, float *z);
+
+// Acceleration (g) and angular velocity (dps) in one go: two I2C transactions
+// (both range registers, then both data blocks) instead of four. The ranges
+// are still decoded live, so another owner changing them is handled.
+esp_err_t read_motion(float accel_g[3], float gyro_dps[3]);
+
+// Wake-on-motion. Switches the IMU to a low-power accelerometer-only mode in
+// which it raises INT2 (GPIO21) when movement passes `threshold_mg`, with the
+// gyro off and no data output. configure_idle() (or disarm) restores the
+// normal idle profile. Experimental: see CONFIG_WATCH_IMU_WAKE_ON_MOTION.
+esp_err_t arm_wake_on_motion(uint8_t threshold_mg);
+esp_err_t disarm_wake_on_motion(void);
+bool wake_on_motion_armed(void);
+
+// Cheap check for a wake-on-motion event: compares the INT2 line with its
+// level when armed, without touching I2C. Only reads STATUS1 (which also
+// clears the event) when the line has changed. Returns true once per event.
+bool take_wake_on_motion_event(void);
 
 }  // namespace brookesia::motion_service

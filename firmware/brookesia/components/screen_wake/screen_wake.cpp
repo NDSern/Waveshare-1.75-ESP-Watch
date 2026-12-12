@@ -16,8 +16,41 @@
 #include <cmath>
 
 #include "bsp/esp-bsp.h"
+#include "esp_attr.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
+#include "esp_lv_adapter_input.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "nvs.h"
+#include "sdkconfig.h"
+
+/* Defaults for the options in main/Kconfig.projbuild ("Watch power saving").
+ * The real build always defines them; these keep the file self-contained. */
+#ifndef CONFIG_WATCH_SCREEN_TIMEOUT_S
+#define CONFIG_WATCH_SCREEN_TIMEOUT_S 10
+#endif
+#ifndef CONFIG_WATCH_NOTIFY_SCREEN_TIMEOUT_S
+#define CONFIG_WATCH_NOTIFY_SCREEN_TIMEOUT_S 5
+#endif
+#ifndef CONFIG_WATCH_DEFAULT_BRIGHTNESS
+#define CONFIG_WATCH_DEFAULT_BRIGHTNESS 60
+#endif
+#if defined(CONFIG_WATCH_DARK_SLOW_TICK) && !defined(CONFIG_WATCH_DARK_IDLE_TICK_MS)
+#define CONFIG_WATCH_DARK_IDLE_TICK_MS 250
+#endif
+#if defined(CONFIG_WATCH_PANEL_SLEEP)
+#ifndef CONFIG_WATCH_PANEL_SLEEP_AFTER_S
+#define CONFIG_WATCH_PANEL_SLEEP_AFTER_S 45
+#endif
+#ifndef CONFIG_WATCH_PANEL_SLEEP_OUT_MS
+#define CONFIG_WATCH_PANEL_SLEEP_OUT_MS 120
+#endif
+#endif
+#if defined(CONFIG_WATCH_IMU_WAKE_ON_MOTION) && !defined(CONFIG_WATCH_IMU_WOM_THRESHOLD_MG)
+#define CONFIG_WATCH_IMU_WOM_THRESHOLD_MG 120
+#endif
 
 namespace brookesia::screen_wake {
 
@@ -25,7 +58,14 @@ namespace {
 
 constexpr char TAG[] = "screen_wake";
 
-constexpr uint32_t IDLE_TIMEOUT_MS = 10000;
+/* Lit time after the last touch before the dim starts. The wearer can change
+ * it on the Display page (saved in NVS); this is the first-boot default. */
+constexpr uint32_t DEFAULT_IDLE_TIMEOUT_MS = CONFIG_WATCH_SCREEN_TIMEOUT_S * 1000U;
+constexpr uint32_t MIN_IDLE_TIMEOUT_MS = 3000;
+constexpr uint32_t MAX_IDLE_TIMEOUT_MS = 120000;
+/* A notification lights the panel for a glance. Untouched, it goes dark after
+ * this instead of the full timeout. */
+constexpr uint32_t NOTIFY_IDLE_TIMEOUT_MS = CONFIG_WATCH_NOTIFY_SCREEN_TIMEOUT_S * 1000U;
 /* 50 ms is the fastest cadence that still divides the 1 s dark timer group, so
  * the aligned-single-pass property is preserved. It is also the coarsest rate
  * that reliably samples a human tap: at the old 100 ms the press and release of
@@ -34,6 +74,27 @@ constexpr uint32_t IDLE_TIMEOUT_MS = 10000;
  * recognised. The extra wake cost is one light-sleep cycle per 50 ms, which is
  * still far below the 40 Hz the dark path used before it was aligned. */
 constexpr uint32_t MONITOR_PERIOD_MS = 50;
+
+#if defined(CONFIG_WATCH_DARK_SLOW_TICK)
+/* Dark tick when nothing is going on. The touch controller's interrupt tells
+ * the next tick that a tap happened in between (see touch_irq_hook), and the
+ * monitor then drops to MONITOR_PERIOD_MS for a short burst to sample the
+ * second tap and any shake properly. Divides the 1 s dark timer group. */
+constexpr uint32_t DARK_IDLE_PERIOD_MS = CONFIG_WATCH_DARK_IDLE_TICK_MS;
+#else
+constexpr uint32_t DARK_IDLE_PERIOD_MS = MONITOR_PERIOD_MS;
+#endif
+/* How long the fast tick runs after a touch interrupt: long enough for a
+ * second tap to land inside DOUBLE_TAP_MS. */
+constexpr uint32_t TOUCH_BURST_MS = 1000;
+/* After a shake hit: the rest of the shake window plus a margin. */
+constexpr uint32_t SHAKE_BURST_MS = 1200;
+/* After a wake-on-motion event: the IMU has to be switched back to its normal
+ * profile first, so the window is longer. */
+constexpr uint32_t MOTION_BURST_MS = 2000;
+/* INT edges closer together than this belong to the same touch: the
+ * controller pulses INT for every report while a finger is down. */
+constexpr int64_t TOUCH_IRQ_BURST_GAP_US = 60000;
 constexpr uint32_t DOUBLE_TAP_MS = 700;
 /* The lit pair is judged more loosely than the wake pair: a wake is a
  * deliberate gesture the user makes with a dark screen and nothing else
@@ -77,6 +138,12 @@ constexpr float SHAKE_MAX_PLAUSIBLE_G = 4.0F;
 // the information is worth at 1 Hz.
 constexpr uint32_t SHAKE_TELEMETRY_MS = 10000;
 
+#if defined(CONFIG_WATCH_POWER_DIAGNOSTICS)
+constexpr bool POWER_DIAGNOSTICS = true;
+#else
+constexpr bool POWER_DIAGNOSTICS = false;
+#endif
+
 // Sustained-motion suppression.
 //
 // Running, typing, or any long task with a moving wrist completes a shake burst
@@ -109,7 +176,46 @@ bool s_screen_on = false;
 void (*s_tick_handler)() = nullptr;
 /* Pending runtime period change, applied on the LVGL task. 0 means none. */
 std::atomic<uint32_t> s_pending_monitor_period{0};
-int s_brightness = 100;
+int s_brightness = CONFIG_WATCH_DEFAULT_BRIGHTNESS;
+/* The user's level as last saved to NVS; written again only when it changes,
+ * and only as the panel goes dark, so dragging a slider is one write. */
+int s_saved_brightness = -1;
+uint32_t s_idle_timeout_ms = DEFAULT_IDLE_TIMEOUT_MS;
+/* Set by a notification wake from dark; any touch clears it. */
+bool s_short_wake = false;
+/* When the current dim began and how inactive the display was then, so the
+ * dim hold lasts DIM_HOLD_MS whatever timeout started it, and a touch during
+ * the dim (inactive time going back down) is recognised. */
+uint32_t s_dim_start_tick = 0;
+uint32_t s_dim_start_inactive = 0;
+
+/* Dark tick state. */
+uint32_t s_dark_period_ms = MONITOR_PERIOD_MS;
+uint32_t s_burst_until = 0;
+bool s_burst_active = false;
+/* Touch interrupt bookkeeping. Written by touch_irq_hook (ISR), read by the
+ * monitor on the LVGL task. */
+std::atomic<uint32_t> s_touch_irq_bursts{0};
+int64_t s_touch_irq_last_us = 0;
+uint32_t s_touch_irq_seen = 0;
+/* Touch starts the interrupt saw since the previous dark read; consumed by
+ * wrapped_touch_read. */
+uint32_t s_dark_irq_taps = 0;
+/* True when the half-pair in s_last_press_tick came from the interrupt, not
+ * from a read, so it has no coordinates and an uncertain time. */
+bool s_last_press_inferred = false;
+bool s_touch_irq_hooked = false;
+
+/* Panel Sleep In state (CONFIG_WATCH_PANEL_SLEEP). */
+bool s_panel_asleep = false;
+uint32_t s_dark_since_tick = 0;
+
+/* Diagnostic override from set_monitor_period_ms(); 0 = none. */
+uint32_t s_period_override_ms = 0;
+
+/* Extra listeners for dark/lit transitions (apps that animate). */
+constexpr int MAX_SCREEN_LISTENERS = 4;
+void (*s_screen_listeners[MAX_SCREEN_LISTENERS])(bool on) = {};
 /* Highest level any consumer may be shown at; 100 means "no cap". Navigation
  * runs a full-screen map for hours, and AMOLED current follows brightness, so
  * it caps this while it is the active app. */
@@ -275,6 +381,176 @@ void restore_lit_timers()
     }
 }
 
+/* ---- persisted settings ------------------------------------------------ */
+
+constexpr char NVS_NAMESPACE[] = "screen_wake";
+constexpr char NVS_KEY_BRIGHTNESS[] = "bright";
+constexpr char NVS_KEY_TIMEOUT[] = "timeout_ms";
+
+void load_settings()
+{
+    nvs_handle_t handle = 0;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) {
+        return;  // first boot: keep the Kconfig defaults
+    }
+    uint8_t brightness = 0;
+    if (nvs_get_u8(handle, NVS_KEY_BRIGHTNESS, &brightness) == ESP_OK &&
+            brightness >= MIN_BRIGHTNESS && brightness <= 100) {
+        s_brightness = brightness;
+        s_saved_brightness = brightness;
+    }
+    uint32_t timeout = 0;
+    if (nvs_get_u32(handle, NVS_KEY_TIMEOUT, &timeout) == ESP_OK &&
+            timeout >= MIN_IDLE_TIMEOUT_MS && timeout <= MAX_IDLE_TIMEOUT_MS) {
+        s_idle_timeout_ms = timeout;
+    }
+    nvs_close(handle);
+}
+
+void save_u32_setting(const char *key, uint32_t value)
+{
+    nvs_handle_t handle = 0;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) {
+        return;
+    }
+    if (nvs_set_u32(handle, key, value) == ESP_OK) {
+        (void)nvs_commit(handle);
+    }
+    nvs_close(handle);
+}
+
+/* Called as the panel goes dark: one flash write per change, never per slider
+ * step. */
+void save_brightness_if_changed()
+{
+    if (s_brightness == s_saved_brightness) {
+        return;
+    }
+    nvs_handle_t handle = 0;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) {
+        return;
+    }
+    if (nvs_set_u8(handle, NVS_KEY_BRIGHTNESS, static_cast<uint8_t>(s_brightness)) == ESP_OK &&
+            nvs_commit(handle) == ESP_OK) {
+        s_saved_brightness = s_brightness;
+    }
+    nvs_close(handle);
+}
+
+/* ---- dark tick ------------------------------------------------------------ */
+
+/* Runs in the touch ISR (the adapter calls it before giving its semaphore).
+ * Counts touch starts: INT pulses for every report while a finger is down, so
+ * an edge after a quiet gap is a new touch. The dark tick compares the count
+ * with what it saw last time to learn that a tap happened between two reads,
+ * which is what lets the tick slow down without missing the first tap. */
+void IRAM_ATTR touch_irq_hook(esp_lcd_touch_handle_t, void *)
+{
+    const int64_t now = esp_timer_get_time();
+    if (now - s_touch_irq_last_us > TOUCH_IRQ_BURST_GAP_US) {
+        s_touch_irq_bursts.fetch_add(1, std::memory_order_relaxed);
+    }
+    s_touch_irq_last_us = now;
+}
+
+void extend_burst(uint32_t now, uint32_t duration_ms)
+{
+    const uint32_t until = now + duration_ms;
+    if (!s_burst_active || static_cast<int32_t>(until - s_burst_until) > 0) {
+        s_burst_until = until;
+    }
+    s_burst_active = true;
+}
+
+uint32_t wanted_dark_period()
+{
+    if (s_period_override_ms != 0) {
+        return s_period_override_ms;
+    }
+    /* Without the interrupt hook a slow tick would miss taps. */
+    if (!s_touch_irq_hooked && s_touch != nullptr) {
+        return MONITOR_PERIOD_MS;
+    }
+    return s_burst_active ? MONITOR_PERIOD_MS : DARK_IDLE_PERIOD_MS;
+}
+
+void align_idle_timers();
+
+/* Applies the dark tick period. Leaving a burst re-phases the 1 s dark timer
+ * group onto the monitor again, so the idle set still runs in one pass. */
+void apply_dark_period()
+{
+    const uint32_t wanted = wanted_dark_period();
+    if (wanted == s_dark_period_ms || s_monitor == nullptr) {
+        return;
+    }
+    const bool slowing = wanted > s_dark_period_ms;
+    s_dark_period_ms = wanted;
+    lv_timer_set_period(s_monitor, wanted);
+    if (slowing) {
+        align_idle_timers();
+    }
+}
+
+/* ---- panel Sleep In -------------------------------------------------------- */
+
+void panel_sleep_in()
+{
+#if defined(CONFIG_WATCH_PANEL_SLEEP)
+    if (s_panel_asleep || s_panel == nullptr) {
+        return;
+    }
+    if (bsp_display_panel_sleep(true) == ESP_OK) {
+        s_panel_asleep = true;
+        ESP_LOGI(TAG, "Panel Sleep In after %u s dark",
+                 static_cast<unsigned>(lv_tick_elaps(s_dark_since_tick) / 1000U));
+    }
+#endif
+}
+
+/* Must run before anything is drawn or DISPON is sent. Blocks the LVGL task
+ * for the settle time, which is the price of the deeper panel sleep. */
+void panel_sleep_out()
+{
+#if defined(CONFIG_WATCH_PANEL_SLEEP)
+    if (!s_panel_asleep) {
+        return;
+    }
+    s_panel_asleep = false;
+    if (bsp_display_panel_sleep(false) != ESP_OK) {
+        ESP_LOGW(TAG, "Panel Sleep Out failed");
+    }
+    vTaskDelay(pdMS_TO_TICKS(CONFIG_WATCH_PANEL_SLEEP_OUT_MS));
+#endif
+}
+
+void notify_screen_listeners(bool on)
+{
+    for (auto *listener : s_screen_listeners) {
+        if (listener != nullptr) {
+            listener(on);
+        }
+    }
+}
+
+/* Rendering into a dark panel is wasted work, whatever is on screen: pause the
+ * display refresh timer while dark and render once, before lighting, on wake. */
+void set_refresh_paused(bool paused)
+{
+    if (s_display == nullptr) {
+        return;
+    }
+    lv_timer_t *refr = lv_display_get_refr_timer(s_display);
+    if (refr == nullptr) {
+        return;
+    }
+    if (paused) {
+        lv_timer_pause(refr);
+    } else {
+        lv_timer_resume(refr);
+    }
+}
+
 /* Brightness fades.
  *
  * A wake used to jump straight to the user's level and an idle timeout cut the
@@ -392,6 +668,8 @@ void begin_dim()
 {
     capture_user_brightness();
     s_dimmed = true;
+    s_dim_start_tick = lv_tick_get();
+    s_dim_start_inactive = lv_display_get_inactive_time(s_display);
     s_sleep_fading = false;
     fade_brightness(bsp_display_brightness_get(), dim_level(), DIM_FADE_MS, FadeDone::NOTHING);
 }
@@ -425,15 +703,25 @@ void set_screen_on_now(bool on, const char *reason)
         return;
     }
 
+    if (on) {
+        /* A panel in Sleep In has to be woken (and given its settle time)
+         * before GRAM is written or DISPON is sent. */
+        panel_sleep_out();
+        set_refresh_paused(false);
+    }
+
     if (on && is_gesture_reason(reason) && s_gesture_wake_handler != nullptr) {
         // Bring the clock face up before the panel is lit, so a wake from a
         // launcher page or a third-party app never shows that screen.  The
         // panel keeps its last frame while dark, so render the face into GRAM
         // first: otherwise the old screen flashes for a frame on wake.
         s_gesture_wake_handler();
-        if (s_display != nullptr) {
-            lv_refr_now(s_display);
-        }
+    }
+    if (on && s_display != nullptr) {
+        /* Rendering was paused while dark, so whatever changed in the
+         * meantime (a notification, an app's state) is drawn now, before the
+         * panel lights, for every wake reason and not only gestures. */
+        lv_refr_now(s_display);
     }
 
     s_screen_on = on;
@@ -477,12 +765,27 @@ void set_screen_on_now(bool on, const char *reason)
         s_shake_hits = 0;
         s_have_last_sample = false;
         s_warmup_samples = SHAKE_WARMUP_SAMPLES;
+        /* A notification glance gets the short timeout until a touch. */
+        s_short_wake = (reason != nullptr && strcmp(reason, "notification") == 0);
+        s_burst_active = false;
+        s_dark_period_ms = MONITOR_PERIOD_MS;
+        if (s_monitor != nullptr) {
+            lv_timer_set_period(s_monitor, MONITOR_PERIOD_MS);
+        }
+        /* The lit profile is the normal one: put the IMU back if it was left
+         * in wake-on-motion. */
+        if (motion_service::wake_on_motion_armed()) {
+            (void)motion_service::disarm_wake_on_motion();
+        }
         ESP_LOGI(TAG, "Screen wake: %s", reason);
     } else {
         stop_fade();
         /* A dimmed or fading panel is below the user's level; their level was
          * already captured when the dim began. */
-        if (!s_dimmed && !s_sleep_fading) {
+        /* Not at boot: the BSP has just set 100 % and the saved level must
+         * not be replaced by it. */
+        const bool booting = (reason != nullptr && strcmp(reason, "boot") == 0);
+        if (!s_dimmed && !s_sleep_fading && !booting) {
             capture_user_brightness();
         }
         s_dimmed = false;
@@ -491,6 +794,17 @@ void set_screen_on_now(bool on, const char *reason)
         // then stop the scan-out: brightness 0 alone still refreshes GRAM.
         bsp_display_brightness_set(0);
         set_panel_gated(true);
+        set_refresh_paused(true);
+        save_brightness_if_changed();
+        s_short_wake = false;
+        s_dark_since_tick = lv_tick_get();
+        s_burst_active = false;
+        s_last_press_inferred = false;
+        s_touch_irq_seen = s_touch_irq_bursts.load();
+        s_dark_period_ms = wanted_dark_period();
+        if (s_monitor != nullptr) {
+            lv_timer_set_period(s_monitor, s_dark_period_ms);
+        }
         align_idle_timers();
         /* The touch read timer is paused rather than slowed: its work is done
          * from monitor_cb below, so the tick has one timer and one wake. */
@@ -503,7 +817,17 @@ void set_screen_on_now(bool on, const char *reason)
         s_last_press_tick = 0;
         s_shake_hits = 0;
         s_have_last_sample = false;
-        s_warmup_samples = SHAKE_WARMUP_SAMPLES;
+        /* The warmup is about settling time after a profile change, so keep
+         * it at about two seconds whatever the idle tick: 20 samples at the
+         * old 10 Hz, fewer at a slower dark tick. */
+        s_warmup_samples = static_cast<int>(
+            (SHAKE_WARMUP_SAMPLES * 2U * MONITOR_PERIOD_MS + DARK_IDLE_PERIOD_MS - 1U) /
+            DARK_IDLE_PERIOD_MS);
+#if defined(CONFIG_WATCH_IMU_WAKE_ON_MOTION)
+        if (motion_service::available() && !motion_service::wake_on_motion_armed()) {
+            (void)motion_service::arm_wake_on_motion(CONFIG_WATCH_IMU_WOM_THRESHOLD_MG);
+        }
+#endif
         /* The quiet clock only runs while dark: a lit period is the user
          * looking at something and says nothing about whether the wrist is
          * still moving. Starting it here means the first ~10 s of continuous
@@ -519,6 +843,39 @@ void set_screen_on_now(bool on, const char *reason)
     if (s_screen_state_handler != nullptr) {
         s_screen_state_handler(on);
     }
+    notify_screen_listeners(on);
+}
+
+/* Pairs dark taps into a wake. `inferred` marks a tap known only from the
+ * touch interrupt: it has no position and its time is only known to within one
+ * dark tick, so the pair window is widened by that much and the distance check
+ * is skipped. At least one tap of a pair must have been seen by a read, so
+ * interrupt noise alone can never light the panel. */
+void register_dark_tap(uint32_t now, bool inferred, lv_coord_t x, lv_coord_t y)
+{
+    uint32_t window = DOUBLE_TAP_MS;
+    if (inferred || s_last_press_inferred) {
+        window += DARK_IDLE_PERIOD_MS;
+    }
+    bool near = true;
+    if (!inferred && !s_last_press_inferred) {
+        const lv_coord_t dx = x - s_last_press_x;
+        const lv_coord_t dy = y - s_last_press_y;
+        near = (dx <= DOUBLE_TAP_SLOP_PX) && (dx >= -DOUBLE_TAP_SLOP_PX) &&
+               (dy <= DOUBLE_TAP_SLOP_PX) && (dy >= -DOUBLE_TAP_SLOP_PX);
+    }
+    const bool both_inferred = inferred && s_last_press_inferred;
+    if (s_last_press_tick != 0 && lv_tick_elaps(s_last_press_tick) <= window && near &&
+            !both_inferred) {
+        s_last_press_tick = 0;
+        s_last_press_inferred = false;
+        request_wake("double-tap");
+        return;
+    }
+    s_last_press_tick = now;
+    s_last_press_inferred = inferred;
+    s_last_press_x = x;
+    s_last_press_y = y;
 }
 
 void wrapped_touch_read(lv_indev_t *indev, lv_indev_data_t *data)
@@ -532,6 +889,11 @@ void wrapped_touch_read(lv_indev_t *indev, lv_indev_data_t *data)
 
     if (s_screen_on) {
         const uint32_t now = lv_tick_get();
+        if (pressed) {
+            /* Someone is using the watch: a notification glance becomes a
+             * normal lit period. */
+            s_short_wake = false;
+        }
         if (s_lit_swallow) {
             /* Keep reporting released until the finger actually lifts. Forcing
              * one sample is not enough: the next read re-reports PRESSED and
@@ -591,20 +953,22 @@ void wrapped_touch_read(lv_indev_t *indev, lv_indev_data_t *data)
     s_lit_swallow = false;
 
     // Dark: consume everything and look for a double-tap.
+    const uint32_t now = lv_tick_get();
+    uint32_t irq_taps = s_dark_irq_taps;
+    s_dark_irq_taps = 0;
     if (pressed && !s_was_pressed) {
-        const uint32_t now = lv_tick_get();
-        const lv_coord_t dx = data->point.x - s_last_press_x;
-        const lv_coord_t dy = data->point.y - s_last_press_y;
-        const bool near = (dx <= DOUBLE_TAP_SLOP_PX) && (dx >= -DOUBLE_TAP_SLOP_PX) &&
-                          (dy <= DOUBLE_TAP_SLOP_PX) && (dy >= -DOUBLE_TAP_SLOP_PX);
-        if (s_last_press_tick != 0 && lv_tick_elaps(s_last_press_tick) <= DOUBLE_TAP_MS && near) {
-            s_last_press_tick = 0;
-            request_wake("double-tap");
-        } else {
-            s_last_press_tick = now;
-            s_last_press_x = data->point.x;
-            s_last_press_y = data->point.y;
+        register_dark_tap(now, false, data->point.x, data->point.y);
+        // This press is one of the touch starts the interrupt counted.
+        if (irq_taps > 0) {
+            --irq_taps;
         }
+    } else if (!pressed && !s_was_pressed && irq_taps > 0) {
+        /* The interrupt saw a touch start, but the finger was already up by
+         * the time of this read and was not down at the previous one: a short
+         * tap fell entirely between two reads. Count one, without position.
+         * The tail of a press this read did see never gets here, because
+         * s_was_pressed is true for it. */
+        register_dark_tap(now, true, 0, 0);
     }
     s_was_pressed = pressed;
 
@@ -625,24 +989,27 @@ void check_shake()
         --s_warmup_samples;
     }
 
-    float gx = 0.0F;
-    float gy = 0.0F;
-    float gz = 0.0F;
+    /* One combined read: both range registers, then the accelerometer and
+     * gyro blocks together (two I2C transactions instead of four). */
+    float accel[3] = {};
+    float gyro[3] = {};
+    const bool motion_ok = motion_service::read_motion(accel, gyro) == ESP_OK;
+
     float dps = 0.0F;
-    const bool gyro_ok = motion_service::read_gyro_dps(&gx, &gy, &gz) == ESP_OK;
+    const bool gyro_ok = motion_ok;
     if (gyro_ok) {
-        dps = std::sqrt(gx * gx + gy * gy + gz * gz);
+        dps = std::sqrt(gyro[0] * gyro[0] + gyro[1] * gyro[1] + gyro[2] * gyro[2]);
     }
 
-    float x = 0.0F;
-    float y = 0.0F;
-    float z = 0.0F;
+    const float x = accel[0];
+    const float y = accel[1];
+    const float z = accel[2];
     float jolt = 0.0F;
     float jump = 0.0F;
     float magnitude = 0.0F;
     bool accel_hit = false;
 
-    if (motion_service::read_accel_g(&x, &y, &z) == ESP_OK) {
+    if (motion_ok) {
         magnitude = std::sqrt(x * x + y * y + z * z);
         jolt = std::fabs(magnitude - 1.0F);
 
@@ -678,7 +1045,7 @@ void check_shake()
     }
 
     const uint32_t now = lv_tick_get();
-    if (lv_tick_elaps(s_telemetry_tick) >= SHAKE_TELEMETRY_MS) {
+    if (POWER_DIAGNOSTICS && lv_tick_elaps(s_telemetry_tick) >= SHAKE_TELEMETRY_MS) {
         s_telemetry_tick = now;
         ESP_LOGI(
             TAG, "%s motion: |a|=%.2f gyro=%.0f dps peak jolt=%.2f jump=%.2f dps=%.0f act=%d",
@@ -726,10 +1093,16 @@ void check_shake()
     s_last_hit_tick = now;
     s_last_motion_tick = now;
     ++s_shake_hits;
-    ESP_LOGI(
-        TAG, "Shake hit %d/%d: jolt=%.2f g jump=%.2f g dps=%.0f", s_shake_hits,
-        SHAKE_HITS_REQUIRED, jolt, jump, dps
-    );
+    if (!s_screen_on) {
+        /* Sample the rest of the shake at the fast rate. */
+        extend_burst(now, SHAKE_BURST_MS);
+    }
+    if (POWER_DIAGNOSTICS) {
+        ESP_LOGI(
+            TAG, "Shake hit %d/%d: jolt=%.2f g jump=%.2f g dps=%.0f", s_shake_hits,
+            SHAKE_HITS_REQUIRED, jolt, jump, dps
+        );
+    }
     if (s_shake_hits >= SHAKE_HITS_REQUIRED) {
         s_shake_hits = 0;
         if (s_screen_on) {
@@ -765,13 +1138,45 @@ void check_shake()
     }
 }
 
+/* Lit-panel idle handling: the timeout, the dim hold and the fade to dark. */
+void monitor_lit()
+{
+    const uint32_t inactive = lv_display_get_inactive_time(s_display);
+    const uint32_t timeout = s_short_wake ? NOTIFY_IDLE_TIMEOUT_MS : s_idle_timeout_ms;
+    if (s_dimmed) {
+        /* A touch (or keep-awake) during the dim brings the panel back; a
+         * fade to dark already under way is cancelled the same way. A touch
+         * shows up as the inactive time dropping below where it was when the
+         * dim began, whatever timeout started the dim. */
+        if (s_keep_awake.load() || inactive < s_dim_start_inactive) {
+            cancel_dim();
+        } else if (!s_sleep_fading && lv_tick_elaps(s_dim_start_tick) >= DIM_HOLD_MS) {
+            /* A notification glance is not vetoed by the app predicate: the
+             * wearer never touched the watch. */
+            if (s_short_wake || s_idle_dim_predicate == nullptr || s_idle_dim_predicate()) {
+                begin_sleep_fade();
+            } else {
+                cancel_dim();
+            }
+        }
+    } else if (!s_keep_awake.load() && inactive >= timeout) {
+        // Only consulted once the timeout has passed, so the idle path stays
+        // cheap. main.cpp's predicate gives apps a longer timeout of their own.
+        if (s_short_wake || s_idle_dim_predicate == nullptr || s_idle_dim_predicate()) {
+            begin_dim();
+        }
+    }
+}
+
 void monitor_cb(lv_timer_t *timer)
 {
     (void)timer;
 
     const uint32_t pending_period = s_pending_monitor_period.exchange(0);
-    if (pending_period != 0 && timer != nullptr) {
-        lv_timer_set_period(timer, pending_period);
+    if (pending_period != 0) {
+        /* Diagnostic override (power_log): it replaces the dark idle period
+         * until the next call. */
+        s_period_override_ms = pending_period;
     }
 
     if (s_wake_requested.exchange(false)) {
@@ -780,25 +1185,7 @@ void monitor_cb(lv_timer_t *timer)
     }
 
     if (s_screen_on) {
-        const uint32_t inactive = lv_display_get_inactive_time(s_display);
-        if (s_dimmed) {
-            /* A touch (or keep-awake) during the dim brings the panel back; a
-             * fade to dark already under way is cancelled the same way. */
-            if (s_keep_awake.load() || inactive < IDLE_TIMEOUT_MS) {
-                cancel_dim();
-            } else if (!s_sleep_fading && inactive >= IDLE_TIMEOUT_MS + DIM_HOLD_MS) {
-                if (s_idle_dim_predicate == nullptr || s_idle_dim_predicate()) {
-                    begin_sleep_fade();
-                } else {
-                    cancel_dim();
-                }
-            }
-        } else if (!s_keep_awake.load() && inactive >= IDLE_TIMEOUT_MS) {
-            // Only consulted at the boundary, so the idle path stays cheap.
-            if (s_idle_dim_predicate == nullptr || s_idle_dim_predicate()) {
-                begin_dim();
-            }
-        }
+        monitor_lit();
         // Shake while lit only matters to apps that registered a handler, so
         // nothing else pays for the IMU reads.
         if (s_awake_shake_handler != nullptr) {
@@ -810,25 +1197,83 @@ void monitor_cb(lv_timer_t *timer)
         return;
     }
 
-    /* Dark: the whole 50 ms set runs here. The touch read and the home poll
-     * used to be their own timers; LVGL stamped them a few ms apart inside a
-     * pass and the adapter's 10 ms floor turned that gap into a second pass. */
+    /* Dark: the whole tick runs here. The touch read and the home poll used to
+     * be their own timers; LVGL stamped them a few ms apart inside a pass and
+     * the adapter's 10 ms floor turned that gap into a second pass. */
+    const uint32_t now = lv_tick_get();
+
+    /* Touch starts the interrupt saw since the last tick. They start a burst
+     * of fast ticks, and the read below uses them to notice a tap that began
+     * and ended between two reads. */
+    const uint32_t bursts = s_touch_irq_bursts.load(std::memory_order_relaxed);
+    const uint32_t new_bursts = bursts - s_touch_irq_seen;
+    s_touch_irq_seen = bursts;
+    if (new_bursts != 0) {
+        extend_burst(now, TOUCH_BURST_MS);
+    }
     if (s_touch != nullptr) {
+        /* Only meaningful when the interrupt hook is installed; otherwise the
+         * read works exactly as before. */
+        s_dark_irq_taps = s_touch_irq_hooked ? new_bursts : 0;
         lv_indev_read(s_touch);
+        s_dark_irq_taps = 0;
     }
     if (s_tick_handler != nullptr) {
         s_tick_handler();
     }
-    /* Shake stays at the old 10 Hz cadence: 20 Hz touch sampling exists only to
-     * catch a tap, and the IMU reads are the expensive part. */
-    if ((s_dark_tick_counter++ & 1u) == 0u) {
-        check_shake();
+
+    if (motion_service::available()) {
+#if defined(CONFIG_WATCH_IMU_WAKE_ON_MOTION)
+        if (motion_service::wake_on_motion_armed()) {
+            /* The IMU watches for movement itself; this is a GPIO read, not
+             * I2C. Movement switches it back to the shake profile and samples
+             * fast for a while. */
+            if (motion_service::take_wake_on_motion_event()) {
+                (void)motion_service::disarm_wake_on_motion();
+                s_have_last_sample = false;
+                /* A short settle instead of the usual 20 samples: the shake is
+                 * already happening. Untested on the wrist; see the PR. */
+                s_warmup_samples = 3;
+                extend_burst(now, MOTION_BURST_MS);
+                if (POWER_DIAGNOSTICS) {
+                    ESP_LOGI(TAG, "Wake-on-motion event");
+                }
+            }
+        } else
+#endif
+        {
+            /* While idle every (slow) tick samples the IMU; during a burst
+             * every other 50 ms tick does, which is the old 10 Hz cadence. */
+            if (!s_burst_active || (s_dark_tick_counter++ & 1u) == 0u) {
+                check_shake();
+            }
+        }
     }
 
     // A double-tap found by the read above must wake now, not one tick later.
     if (s_wake_requested.exchange(false)) {
         set_screen_on_now(true, s_wake_reason.load());
+        return;
     }
+
+    if (s_burst_active && static_cast<int32_t>(now - s_burst_until) >= 0) {
+        s_burst_active = false;
+        s_dark_tick_counter = 0;
+#if defined(CONFIG_WATCH_IMU_WAKE_ON_MOTION)
+        /* Quiet again: hand motion watching back to the IMU. */
+        if (motion_service::available() && !motion_service::wake_on_motion_armed()) {
+            (void)motion_service::arm_wake_on_motion(CONFIG_WATCH_IMU_WOM_THRESHOLD_MG);
+        }
+#endif
+    }
+    apply_dark_period();
+
+#if defined(CONFIG_WATCH_PANEL_SLEEP)
+    if (!s_panel_asleep &&
+            lv_tick_elaps(s_dark_since_tick) >= CONFIG_WATCH_PANEL_SLEEP_AFTER_S * 1000U) {
+        panel_sleep_in();
+    }
+#endif
 }
 
 }  // namespace
@@ -844,6 +1289,7 @@ esp_err_t start(lv_display_t *display, esp_lcd_panel_handle_t panel)
 
     s_display = display;
     s_panel = panel;
+    load_settings();
     // The firmware registers touch through the LVGL adapter, not through
     // bsp_display_start(), so bsp_display_get_input_dev() stays NULL here.
     for (lv_indev_t *indev = lv_indev_get_next(nullptr); indev != nullptr;
@@ -862,6 +1308,19 @@ esp_err_t start(lv_display_t *display, esp_lcd_panel_handle_t panel)
             s_touch = nullptr;
         } else {
             lv_indev_set_read_cb(s_touch, wrapped_touch_read);
+#if defined(CONFIG_WATCH_DARK_SLOW_TICK)
+            /* Count touch starts from the controller's interrupt so the dark
+             * tick can slow down. Without the hook the dark tick stays at
+             * MONITOR_PERIOD_MS, exactly as before. */
+            esp_lv_adapter_touch_callbacks_t callbacks = {};
+            callbacks.on_interrupt = touch_irq_hook;
+            if (esp_lv_adapter_set_touch_callbacks(s_touch, &callbacks) == ESP_OK) {
+                s_touch_irq_hooked = true;
+            } else {
+                ESP_LOGW(TAG, "Touch interrupt hook unavailable; dark tick stays at %u ms",
+                         static_cast<unsigned>(MONITOR_PERIOD_MS));
+            }
+#endif
         }
     }
 
@@ -986,6 +1445,73 @@ void clear_dark_timer(lv_timer_t *timer)
         if (s_dark_timers[i].timer == timer) {
             s_dark_timers[i] = s_dark_timers[--s_dark_timer_count];
             return;
+        }
+    }
+}
+
+void set_user_brightness(int pct)
+{
+    if (pct < MIN_BRIGHTNESS) {
+        pct = MIN_BRIGHTNESS;
+    } else if (pct > 100) {
+        pct = 100;
+    }
+    s_brightness = pct;
+    if (s_screen_on && !s_dimmed) {
+        stop_fade();
+        bsp_display_brightness_set(capped_brightness(pct));
+    }
+    // Saved to NVS when the panel next goes dark.
+}
+
+int user_brightness(void)
+{
+    return s_brightness;
+}
+
+void set_idle_timeout_ms(uint32_t timeout_ms)
+{
+    if (timeout_ms < MIN_IDLE_TIMEOUT_MS) {
+        timeout_ms = MIN_IDLE_TIMEOUT_MS;
+    } else if (timeout_ms > MAX_IDLE_TIMEOUT_MS) {
+        timeout_ms = MAX_IDLE_TIMEOUT_MS;
+    }
+    if (timeout_ms == s_idle_timeout_ms) {
+        return;
+    }
+    s_idle_timeout_ms = timeout_ms;
+    save_u32_setting(NVS_KEY_TIMEOUT, timeout_ms);
+}
+
+uint32_t idle_timeout_ms(void)
+{
+    return s_idle_timeout_ms;
+}
+
+void add_screen_state_listener(void (*listener)(bool on))
+{
+    if (listener == nullptr) {
+        return;
+    }
+    for (auto &slot : s_screen_listeners) {
+        if (slot == listener) {
+            return;
+        }
+    }
+    for (auto &slot : s_screen_listeners) {
+        if (slot == nullptr) {
+            slot = listener;
+            return;
+        }
+    }
+    ESP_LOGW(TAG, "Screen state listener table full");
+}
+
+void remove_screen_state_listener(void (*listener)(bool on))
+{
+    for (auto &slot : s_screen_listeners) {
+        if (slot == listener) {
+            slot = nullptr;
         }
     }
 }

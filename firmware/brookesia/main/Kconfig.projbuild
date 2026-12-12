@@ -26,3 +26,128 @@ menu "Brookesia firmware diagnostics"
             compiled; this only controls whether they appear on the watch.
 
 endmenu
+
+menu "Watch power saving"
+
+    config WATCH_SCREEN_TIMEOUT_S
+        int "Default screen timeout on the clock face (seconds)"
+        range 3 120
+        default 10
+        help
+            How long the panel stays lit after the last touch before it dims.
+            This is only the first-boot default: the Display page in Settings
+            lets the wearer change it, and their choice is saved.
+
+    config WATCH_APP_SCREEN_TIMEOUT_S
+        int "Screen timeout while an app is open (seconds)"
+        range 10 600
+        default 30
+        help
+            Apps used to keep the panel lit for as long as they were in front,
+            so an app left open drained the battery until home was pressed.
+            They now time out too, just later than the clock face. Apps that
+            really need the screen (navigation, a running timer, a file
+            transfer) still hold it with screen_wake::set_keep_awake().
+
+    config WATCH_NOTIFY_SCREEN_TIMEOUT_S
+        int "Screen timeout after a notification lights the panel (seconds)"
+        range 2 60
+        default 5
+        help
+            A notification lights the panel so the wearer can glance at it.
+            If they do not touch the screen it goes dark after this time,
+            instead of the full screen timeout. Any touch switches back to
+            the normal timeout.
+
+    config WATCH_DEFAULT_BRIGHTNESS
+        int "Default brightness on first boot (percent)"
+        range 20 100
+        default 60
+        help
+            Used until the wearer picks a brightness. Their choice is saved
+            and restored after a restart.
+
+    config WATCH_DARK_SLOW_TICK
+        bool "Slow down the dark-screen tick and use the touch interrupt"
+        default y
+        help
+            While the screen is off the watch used to wake every 50 ms to
+            look for a double tap. With this on it wakes every
+            WATCH_DARK_IDLE_TICK_MS instead and uses the touch controller's
+            interrupt to notice that a tap happened in between, then samples
+            quickly for a short while to catch the second tap. Turn this off
+            to go back to the old behaviour if double-tap wake gets worse.
+
+    config WATCH_DARK_IDLE_TICK_MS
+        int "Dark-screen tick when nothing is happening (ms)"
+        depends on WATCH_DARK_SLOW_TICK
+        range 100 1000
+        default 250
+        help
+            Should divide 1000 so the 1 s dark timers stay on the same tick.
+
+    config WATCH_PANEL_SLEEP
+        bool "Put the panel into Sleep In after a long dark spell"
+        default y
+        help
+            The screen-off state only stops the CO5300's scan-out (DISPOFF).
+            With this on, the panel is also sent Sleep In once the screen has
+            been dark for WATCH_PANEL_SLEEP_AFTER_S, and Sleep Out on the next
+            wake. A wake from Sleep In takes WATCH_PANEL_SLEEP_OUT_MS longer.
+
+    config WATCH_PANEL_SLEEP_AFTER_S
+        int "Dark time before Sleep In (seconds)"
+        depends on WATCH_PANEL_SLEEP
+        range 5 600
+        default 45
+
+    config WATCH_PANEL_SLEEP_OUT_MS
+        int "Settle time after Sleep Out (ms)"
+        depends on WATCH_PANEL_SLEEP
+        range 5 600
+        default 120
+        help
+            The vendor init sequence waits 600 ms after Sleep Out. Typical
+            AMOLED drivers need about 120 ms. If the first frame after a
+            long dark spell looks wrong, raise this.
+
+    config WATCH_IMU_WAKE_ON_MOTION
+        bool "Use the IMU's wake-on-motion while dark (experimental)"
+        default n
+        help
+            Turns the gyro off while the screen is dark and lets the QMI8658
+            watch for movement on its own in a low-power accelerometer mode.
+            Shake detection then only runs for a few seconds after the IMU
+            reports movement. Saves the gyro's current most of the day, but it
+            changes how shake-to-wake behaves and needs testing on the wrist.
+
+    config WATCH_IMU_WOM_THRESHOLD_MG
+        int "Wake-on-motion threshold (mg)"
+        depends on WATCH_IMU_WAKE_ON_MOTION
+        range 16 255
+        default 120
+
+    config WATCH_BLE_DARK_INTERVAL_MS
+        int "BLE connection interval while the screen is dark (ms, 0 = unchanged)"
+        range 0 1000
+        default 450
+        help
+            While dark the phone link asks for this interval (slave latency
+            stays at 4 and the supervision timeout goes to 6 s). Notifications
+            can then arrive up to a couple of seconds later than with the
+            screen on. Set 0 to keep the lit parameters all the time.
+
+    config WATCH_PMU_POLL_DARK_S
+        int "Battery and charger poll while the screen is dark (seconds)"
+        range 2 60
+        default 15
+
+    config WATCH_POWER_DIAGNOSTICS
+        bool "Power and motion diagnostic logging"
+        default y
+        help
+            Shake telemetry every 10 s while dark, a line per shake hit, and
+            the touch-interrupt counters. Turn off for everyday wear; the
+            sdkconfig.release fragment does.
+
+endmenu
