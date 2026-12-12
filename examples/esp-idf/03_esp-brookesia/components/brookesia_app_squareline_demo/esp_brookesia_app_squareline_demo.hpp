@@ -60,9 +60,17 @@ public:
      * and coming back; only the widgets are ephemeral.
      *
      * @param icon 72-byte 1-bit 24x24 mask, or nullptr for a card with no icon.
+     * @return true when `key` was not already showing (a new card), false when
+     *         an existing card was updated in place.
      */
-    void upsert_notification(uint32_t key, const char *app, const char *title,
+    bool upsert_notification(uint32_t key, const char *app, const char *title,
                              const char *text, const uint8_t *icon);
+
+    /**
+     * Copies the keys of the cards currently held, newest first.
+     * @return the number of keys written, at most `cap`.
+     */
+    size_t notification_keys(uint32_t *out, size_t cap) const;
 
     /** Drop the card with this key, if present. */
     void remove_notification(uint32_t key);
@@ -110,6 +118,8 @@ protected:
     bool run(void) override;
     bool back(void) override;
     bool pause(void) override;
+    bool resume(void) override;
+    bool close(void) override;
 
 private:
     static SquarelineDemo *_instance;
@@ -127,6 +137,11 @@ private:
 
     /* ---- notification list ---- */
     void build_notification_list(lv_obj_t *screen);
+    void build_notification_badge(lv_obj_t *screen);
+    /* Forgets the list, count chip, badge and card widgets. With
+     * delete_objects the widgets are deleted first (pause: the screen lives on);
+     * without it only the pointers are dropped (close: the core deletes them). */
+    void drop_notification_widgets(bool delete_objects);
     void relayout_notifications(void);
     void sync_compact(void);
     void update_notif_count(void);

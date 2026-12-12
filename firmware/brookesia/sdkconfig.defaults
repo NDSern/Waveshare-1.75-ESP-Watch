@@ -151,7 +151,6 @@ CONFIG_BT_CTRL_BLE_MAX_ACT=2
 CONFIG_BT_CTRL_DTM_ENABLE=n
 CONFIG_BT_CTRL_BLE_MASTER=y
 CONFIG_BT_CTRL_BLE_SCAN=n
-CONFIG_BT_CTRL_BLE_SECURITY_ENABLE=n
 
 # Wi-Fi credentials and BLE bonds are secrets; keep NVS encrypted. The XTS keys
 # are derived from an HMAC key burnt into eFuse block 0 on first boot, so the
