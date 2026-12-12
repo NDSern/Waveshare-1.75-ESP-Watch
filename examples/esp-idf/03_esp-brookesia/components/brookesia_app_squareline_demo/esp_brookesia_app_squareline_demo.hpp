@@ -134,6 +134,11 @@ private:
 
     void build_quick_settings(lv_obj_t *screen);
     void refresh_overlays(void);
+    /* Quick settings slide in from the top and back out; instant when the
+     * face cannot animate (dark panel, another app in front). */
+    void show_quick_settings(void);
+    void close_quick_settings(bool animated);
+    static void on_qs_closed(lv_anim_t *anim);
 
     /* ---- notification list ---- */
     void build_notification_list(lv_obj_t *screen);
@@ -194,8 +199,14 @@ private:
     lv_obj_t *_wifi_dot = nullptr;
 
     lv_obj_t *_qs_panel = nullptr;
+    lv_obj_t *_qs_column = nullptr;
+    bool _qs_closing = false;
     lv_obj_t *_wifi_switch = nullptr;
     lv_obj_t *_ble_switch = nullptr;
+    lv_obj_t *_wifi_icon = nullptr;
+    lv_obj_t *_ble_icon = nullptr;
+    lv_obj_t *_wifi_sub = nullptr;
+    lv_obj_t *_ble_sub = nullptr;
     lv_obj_t *_brightness_slider = nullptr;
 
     /**

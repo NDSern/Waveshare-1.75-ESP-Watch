@@ -41,7 +41,10 @@ constexpr int PRESET_VIEW_W = 244;
 constexpr int PRESET_VIEW_H = 320;
 
 constexpr int64_t MAX_DURATION_S = 99 * 60 + 59;
-constexpr uint32_t TICK_PERIOD_MS = 200;
+/* 10 Hz while lit so the ring creeps rather than steps: at 5 Hz a short timer
+ * moved in visible 2-3 degree jumps. Each tick only repaints the sliver of arc
+ * that changed, and the dark period below is unchanged. */
+constexpr uint32_t TICK_PERIOD_MS = 100;
 /* The countdown timer is stretched while the panel is dark; one second is the
  * finest resolution the display needs then, and it keeps the idle wake count
  * down while a timer runs in the background. */
@@ -69,6 +72,12 @@ constexpr int64_t ALERT_ATTENTION_US = 60LL * 1000000LL;
  * caption and two 72 px (~7 mm) buttons. */
 constexpr int ARC_D = 420;
 constexpr int ARC_W = 10;
+/* Arc resolution: one step per 0.1 degree. */
+constexpr int32_t ARC_MAX = 3600;
+/* Views slide up this far as they appear (no fade: a full-screen opacity
+ * change would need a full-screen layer). */
+constexpr int VIEW_ENTER_DY = 18;
+constexpr uint32_t VIEW_ENTER_MS = 200;
 constexpr int CTRL_W = 104;
 constexpr int CTRL_H = 72;
 constexpr int CTRL_DX = 60;
@@ -96,14 +105,43 @@ constexpr Preset PRESETS[] = {
 
 constexpr int PRESET_COUNT = static_cast<int>(sizeof(PRESETS) / sizeof(PRESETS[0]));
 
-constexpr uint32_t COLOR_BG = 0x05060A;
-constexpr uint32_t COLOR_CELL = 0x161821;
-constexpr uint32_t COLOR_CELL_PRESSED = 0x232633;
+/* The watch-wide palette (face, quick settings, Settings): true black, the
+ * same card grey and the same secondary text, instead of a blue-tinted set
+ * of its own. */
+constexpr uint32_t COLOR_BG = 0x000000;
+constexpr uint32_t COLOR_CELL = 0x161618;
+constexpr uint32_t COLOR_CELL_PRESSED = 0x222226;
 constexpr uint32_t COLOR_ACCENT = 0x27C1A8;
-constexpr uint32_t COLOR_TEXT = 0xF2F4F8;
-constexpr uint32_t COLOR_MUTED = 0x9BA0AE;
+constexpr uint32_t COLOR_TEXT = 0xFFFFFF;
+constexpr uint32_t COLOR_MUTED = 0x8E8E93;
 constexpr uint32_t COLOR_ALERT = 0xFF453A;
-constexpr uint32_t COLOR_ARC_TRACK = 0x1B1D26;
+constexpr uint32_t COLOR_ARC_TRACK = 0x1C1C1E;
+constexpr uint32_t COLOR_ROLLER_SELECTED = 0x222226;
+
+void view_enter_anim_cb(void *obj, int32_t value)
+{
+    lv_obj_set_style_translate_y(static_cast<lv_obj_t *>(obj), value, LV_PART_MAIN);
+}
+
+/* Slide a view that was just unhidden into place. Only while the panel is lit:
+ * a dark panel would render frames nobody sees. */
+void animate_view_in(lv_obj_t *view)
+{
+    lv_anim_delete(view, view_enter_anim_cb);
+    if (!brookesia::screen_wake::is_screen_on()) {
+        lv_obj_set_style_translate_y(view, 0, LV_PART_MAIN);
+        return;
+    }
+    view_enter_anim_cb(view, VIEW_ENTER_DY);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, view);
+    lv_anim_set_exec_cb(&a, view_enter_anim_cb);
+    lv_anim_set_values(&a, VIEW_ENTER_DY, 0);
+    lv_anim_set_duration(&a, VIEW_ENTER_MS);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_start(&a);
+}
 constexpr uint32_t COLOR_ON_ACCENT = 0x04221D;
 constexpr uint32_t COLOR_ON_ALERT = 0x2A0705;
 
@@ -398,8 +436,8 @@ void Timer::buildUi()
     lv_obj_set_style_text_color(_roller_sec, lv_color_hex(COLOR_MUTED), LV_PART_MAIN);
     lv_obj_set_style_text_color(_roller_min, lv_color_hex(COLOR_ACCENT), LV_PART_SELECTED);
     lv_obj_set_style_text_color(_roller_sec, lv_color_hex(COLOR_ACCENT), LV_PART_SELECTED);
-    lv_obj_set_style_bg_color(_roller_min, lv_color_hex(0x1D2030), LV_PART_SELECTED);
-    lv_obj_set_style_bg_color(_roller_sec, lv_color_hex(0x1D2030), LV_PART_SELECTED);
+    lv_obj_set_style_bg_color(_roller_min, lv_color_hex(COLOR_ROLLER_SELECTED), LV_PART_SELECTED);
+    lv_obj_set_style_bg_color(_roller_sec, lv_color_hex(COLOR_ROLLER_SELECTED), LV_PART_SELECTED);
     lv_obj_set_style_bg_opa(_roller_min, LV_OPA_COVER, LV_PART_SELECTED);
     lv_obj_set_style_bg_opa(_roller_sec, LV_OPA_COVER, LV_PART_SELECTED);
 
@@ -453,8 +491,8 @@ void Timer::buildUi()
     lv_obj_center(_progress_arc);
     lv_arc_set_rotation(_progress_arc, 270);
     lv_arc_set_bg_angles(_progress_arc, 0, 360);
-    lv_arc_set_range(_progress_arc, 0, 1000);
-    lv_arc_set_value(_progress_arc, 1000);
+    lv_arc_set_range(_progress_arc, 0, ARC_MAX);
+    lv_arc_set_value(_progress_arc, ARC_MAX);
     lv_obj_remove_style(_progress_arc, nullptr, LV_PART_KNOB);
     lv_obj_remove_flag(_progress_arc, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(_progress_arc, LV_OBJ_FLAG_SCROLLABLE);
@@ -526,7 +564,11 @@ void Timer::showPresets()
     if (_presets_view == nullptr) {
         return;
     }
+    const bool was_hidden = lv_obj_has_flag(_presets_view, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(_presets_view, LV_OBJ_FLAG_HIDDEN);
+    if (was_hidden) {
+        animate_view_in(_presets_view);
+    }
     if (_editor_view != nullptr) {
         lv_obj_add_flag(_editor_view, LV_OBJ_FLAG_HIDDEN);
     }
@@ -541,9 +583,13 @@ void Timer::showEditor()
     if (_editor_view == nullptr) {
         return;
     }
+    const bool was_hidden = lv_obj_has_flag(_editor_view, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(_presets_view, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(_editor_view, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(_running_view, LV_OBJ_FLAG_HIDDEN);
+    if (was_hidden) {
+        animate_view_in(_editor_view);
+    }
     releaseKeepAwake();
 }
 
@@ -552,9 +598,13 @@ void Timer::showRunning()
     if (_running_view == nullptr) {
         return;
     }
+    const bool was_hidden = lv_obj_has_flag(_running_view, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(_presets_view, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(_editor_view, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(_running_view, LV_OBJ_FLAG_HIDDEN);
+    if (was_hidden) {
+        animate_view_in(_running_view);
+    }
     syncControls();
     updateRunningView();
     /* The user asked for the panel to stay lit for the whole countdown, but
@@ -715,11 +765,11 @@ void Timer::updateRunningView()
     setCountdownText(text);
 
     if (_progress_arc != nullptr && duration > 0) {
-        int64_t value = remaining_us * 1000 / duration;
+        int64_t value = remaining_us * ARC_MAX / duration;
         if (value < 0) {
             value = 0;
-        } else if (value > 1000) {
-            value = 1000;
+        } else if (value > ARC_MAX) {
+            value = ARC_MAX;
         }
         lv_arc_set_value(_progress_arc, static_cast<int32_t>(value));
     }
@@ -952,7 +1002,7 @@ void Timer::applyAlertVisuals()
         return;
     }
     if (_progress_arc != nullptr) {
-        lv_arc_set_value(_progress_arc, 1000);
+        lv_arc_set_value(_progress_arc, ARC_MAX);
     }
     if (_presets_view != nullptr) {
         lv_obj_add_flag(_presets_view, LV_OBJ_FLAG_HIDDEN);

@@ -33,6 +33,7 @@ idf_component_register(
         "main.cpp"
         "display_perf_monitor.cpp"
         "ui_motion_boost.cpp"
+        "ui_screen_transition.cpp"
     INCLUDE_DIRS "."
     REQUIRES ${BROOKESIA_UI_REQUIRES}
 )

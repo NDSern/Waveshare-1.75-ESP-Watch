@@ -16,6 +16,38 @@ using namespace esp_brookesia::gui;
 
 namespace esp_brookesia::systems::phone {
 
+namespace {
+
+/* Icon press feedback. The image used to snap between its two sizes; now its
+ * scale eases in on press and springs back on release. Only the scale moves:
+ * the object keeps its default size, so the grid layout never shifts. */
+constexpr uint32_t ICON_PRESS_MS = 90;
+constexpr uint32_t ICON_RELEASE_MS = 200;
+
+void icon_scale_anim_cb(void *obj, int32_t value)
+{
+    lv_image_set_scale(static_cast<lv_obj_t *>(obj), static_cast<uint32_t>(value));
+}
+
+void animate_icon_scale(lv_obj_t *image, int target, uint32_t duration, lv_anim_path_cb_t path)
+{
+    lv_anim_delete(image, icon_scale_anim_cb);
+    const int current = static_cast<int>(lv_image_get_scale(image));
+    if (current == target) {
+        return;
+    }
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, image);
+    lv_anim_set_exec_cb(&a, icon_scale_anim_cb);
+    lv_anim_set_values(&a, current, target);
+    lv_anim_set_duration(&a, duration);
+    lv_anim_set_path_cb(&a, path);
+    lv_anim_start(&a);
+}
+
+} // namespace
+
 AppLauncherIcon::AppLauncherIcon(base::Context &core, const Info &info, const Data &data):
     _system_context(core),
     _info(info),
@@ -259,9 +291,7 @@ void AppLauncherIcon::onIconTouchEventCallback(lv_event_t *event)
             break;
         }
         // Zoom out icon
-        lv_image_set_scale(icon_image_obj, icon->_image_press_zoom);
-        lv_obj_set_size(icon_image_obj, icon->_data.image.press_size.width, icon->_data.image.press_size.height);
-        lv_obj_refr_size(icon_image_obj);
+        animate_icon_scale(icon_image_obj, icon->_image_press_zoom, ICON_PRESS_MS, lv_anim_path_ease_out);
         icon->_flags.is_pressed_losted = false;
         icon->_flags.is_drag_started = false;
         icon->_press_point = pt;
@@ -298,9 +328,7 @@ void AppLauncherIcon::onIconTouchEventCallback(lv_event_t *event)
     case LV_EVENT_RELEASED:
         ESP_UTILS_LOGD("Released");
         // Zoom in icon
-        lv_image_set_scale(icon_image_obj, icon->_image_default_zoom);
-        lv_obj_set_size(icon_image_obj, icon->_data.image.default_size.width, icon->_data.image.default_size.height);
-        lv_obj_refr_size(icon_image_obj);
+        animate_icon_scale(icon_image_obj, icon->_image_default_zoom, ICON_RELEASE_MS, lv_anim_path_overshoot);
         break;
     default:
         ESP_UTILS_CHECK_FALSE_EXIT(false, "Invalid event code(%d)", event_code);

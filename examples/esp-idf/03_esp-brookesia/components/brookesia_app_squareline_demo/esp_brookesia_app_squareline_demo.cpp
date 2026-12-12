@@ -76,6 +76,16 @@ constexpr uint32_t CARD = 0x141416;        // tile / panel card surface
 
 // Round-screen safe content width, centred.
 constexpr int PANEL_WIDTH = 300;
+/* Quick settings rows: four 72 px cards with 10 px gaps, 318 px tall. The worst
+ * corner sits at (150, 159), 219 px from the centre, inside the battery ring. */
+constexpr int QS_ROW_GAP = 10;
+constexpr uint32_t QS_CARD = 0x161618;        /* same surface as the notification cards */
+constexpr uint32_t QS_CARD_PRESSED = 0x222226;
+constexpr uint32_t QS_BORDER = 0x26262A;
+constexpr int QS_RADIUS = 22;
+constexpr uint32_t QS_IN_MS = 240;
+constexpr uint32_t QS_OUT_MS = 170;
+constexpr int QS_SHIFT = -36;
 /* Touch targets: watchOS asks for 44 pt and Wear OS for 48 dp, about 7 mm. This
  * panel is 466 px across 44.5 mm (~10.5 px/mm), so 72 px is the floor. */
 constexpr int TOUCH_MIN = 72;
@@ -174,12 +184,15 @@ void set_text_color(lv_obj_t *obj, uint32_t hex)
 }
 }
 
-static void update_time(lv_obj_t *time_label, lv_obj_t *date_label)
+/* Returns true when the clock moved on to a new minute (not on first set). */
+static bool update_time(lv_obj_t *time_label, lv_obj_t *date_label)
 {
     if (!brookesia::time_service::is_time_valid()) {
         set_label_text(time_label, "--:--");
-        set_label_text(date_label, "No time");
-        return;
+        /* Say what fixes it, not just that it is missing: the phone app sets
+         * the clock as soon as it connects. */
+        set_label_text(date_label, "Sync from phone");
+        return false;
     }
 
     const time_t now = time(nullptr);
@@ -188,6 +201,9 @@ static void update_time(lv_obj_t *time_label, lv_obj_t *date_label)
 
     char hhmm[8] = {};
     snprintf(hhmm, sizeof(hhmm), "%02d:%02d", local.tm_hour, local.tm_min);
+    const char *shown = lv_label_get_text(time_label);
+    const bool minute_changed = shown != nullptr && shown[0] != '-' && shown[0] != '\0' &&
+                                strcmp(shown, hhmm) != 0;
     set_label_text(time_label, hhmm);
 
     /* "%a %d/%m" -> "Wed 02/12". Numbers avoid any locale dependency: the font
@@ -195,6 +211,7 @@ static void update_time(lv_obj_t *time_label, lv_obj_t *date_label)
     char date[24] = {};
     strftime(date, sizeof(date), "%a %d/%m", &local);
     set_label_text(date_label, date);
+    return minute_changed;
 }
 
 static const char *runtime_text(const brookesia::system_status::Snapshot &snap)
@@ -263,19 +280,33 @@ static void update_status(lv_obj_t *label, lv_obj_t *runtime, lv_obj_t *wifi,
         }
     } else {
         const int pct = snap.battery_percent;
-        char percent[8] = {};
-        snprintf(percent, sizeof(percent), "%d%%", pct);
-        set_label_text(label, percent);
-        set_text_color(label, snap.charging ? CHARGING : SECONDARY);
-        lv_obj_remove_flag(label, LV_OBJ_FLAG_HIDDEN);
-        if (runtime != nullptr) {
-            const char *text = runtime_text(snap);
-            set_label_text(runtime, text);
-            set_text_color(runtime, pct <= 15 && !snap.charging ? LOW : SECONDARY);
-            if (text[0] == '\0') {
-                lv_obj_add_flag(runtime, LV_OBJ_FLAG_HIDDEN);
-            } else {
-                lv_obj_remove_flag(runtime, LV_OBJ_FLAG_HIDDEN);
+        const char *estimate = runtime_text(snap);
+        /* One battery line, not two. While discharging with an honest estimate
+         * the time left is what matters, so it takes the big line on its own;
+         * the percentage comes back when charging, when low, or when there is
+         * no estimate yet. The edge ring still shows the level at all times. */
+        const bool show_time_left = runtime != nullptr && !snap.charging && pct > 20 &&
+                                    snap.battery_runtime_status == BATTERY_ESTIMATE_OK &&
+                                    estimate[0] != '\0';
+        if (show_time_left) {
+            set_label_text(label, estimate);
+            set_text_color(label, SECONDARY);
+            lv_obj_remove_flag(label, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(runtime, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            char percent[8] = {};
+            snprintf(percent, sizeof(percent), "%d%%", pct);
+            set_label_text(label, percent);
+            set_text_color(label, snap.charging ? CHARGING : pct <= 15 ? LOW : SECONDARY);
+            lv_obj_remove_flag(label, LV_OBJ_FLAG_HIDDEN);
+            if (runtime != nullptr) {
+                set_label_text(runtime, estimate);
+                set_text_color(runtime, pct <= 15 && !snap.charging ? LOW : SECONDARY);
+                if (estimate[0] == '\0') {
+                    lv_obj_add_flag(runtime, LV_OBJ_FLAG_HIDDEN);
+                } else {
+                    lv_obj_remove_flag(runtime, LV_OBJ_FLAG_HIDDEN);
+                }
             }
         }
     }
@@ -340,12 +371,89 @@ static lv_obj_t *make_column(lv_obj_t *parent)
     lv_obj_center(col);
     lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_row(col, 18, 0);
+    lv_obj_set_style_pad_row(col, QS_ROW_GAP, 0);
     return col;
 }
 
-/* The whole row is the target, not just the 40 px tall switch: a tap anywhere on
- * "Wi-Fi  [o ]" flips it, the way a watch quick-settings tile works. */
+static void style_qs_card(lv_obj_t *card, bool pressable)
+{
+    lv_obj_set_size(card, PANEL_WIDTH, TOUCH_MIN);
+    lv_obj_set_style_radius(card, QS_RADIUS, 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(QS_CARD), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(QS_BORDER), 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_pad_hor(card, 18, 0);
+    lv_obj_set_style_pad_column(card, 12, 0);
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    if (pressable) {
+        lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_bg_color(card, lv_color_hex(QS_CARD_PRESSED), LV_STATE_PRESSED);
+        /* A light squeeze under the finger, eased by the style transition. */
+        lv_obj_set_style_transform_width(card, -4, LV_STATE_PRESSED);
+        lv_obj_set_style_transform_height(card, -2, LV_STATE_PRESSED);
+        static const lv_style_prop_t props[] = {
+            LV_STYLE_BG_COLOR, LV_STYLE_TRANSFORM_WIDTH, LV_STYLE_TRANSFORM_HEIGHT, LV_STYLE_PROP_INV,
+        };
+        static lv_style_transition_dsc_t trans;
+        static bool trans_ready = false;
+        if (!trans_ready) {
+            lv_style_transition_dsc_init(&trans, props, lv_anim_path_ease_out, 120, 0, nullptr);
+            trans_ready = true;
+        }
+        lv_obj_set_style_transition(card, &trans, LV_STATE_DEFAULT);
+        lv_obj_set_style_transition(card, &trans, LV_STATE_PRESSED);
+    }
+}
+
+/* One card row: icon, title over a status line, then a trailing widget. */
+static lv_obj_t *add_qs_row(lv_obj_t *parent, const char *icon, const char *title,
+                            lv_obj_t **icon_out, lv_obj_t **sub_out)
+{
+    lv_obj_t *row = lv_obj_create(parent);
+    lv_obj_remove_style_all(row);
+    style_qs_card(row, true);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t *glyph = lv_label_create(row);
+    lv_label_set_text_static(glyph, icon);
+    lv_obj_set_style_text_font(glyph, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(glyph, lv_color_hex(SECONDARY), 0);
+    lv_obj_set_width(glyph, 30);
+    lv_obj_set_style_text_align(glyph, LV_TEXT_ALIGN_CENTER, 0);
+
+    lv_obj_t *text = lv_obj_create(row);
+    lv_obj_remove_style_all(text);
+    lv_obj_set_height(text, LV_SIZE_CONTENT);
+    lv_obj_set_flex_grow(text, 1);
+    lv_obj_set_flex_flow(text, LV_FLEX_FLOW_COLUMN);
+    lv_obj_remove_flag(text, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(text, LV_OBJ_FLAG_EVENT_BUBBLE);
+
+    lv_obj_t *name = lv_label_create(text);
+    lv_label_set_text_static(name, title);
+    lv_obj_set_style_text_font(name, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(name, lv_color_white(), 0);
+
+    lv_obj_t *sub = lv_label_create(text);
+    lv_label_set_text_static(sub, "");
+    lv_label_set_long_mode(sub, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_width(sub, lv_pct(100));
+    lv_obj_set_style_text_font(sub, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(sub, lv_color_hex(SECONDARY), 0);
+
+    if (icon_out != nullptr) {
+        *icon_out = glyph;
+    }
+    if (sub_out != nullptr) {
+        *sub_out = sub;
+    }
+    return row;
+}
+
+/* The whole card is the target, not just the switch: a tap anywhere on the row
+ * flips it, the way a watch quick-settings tile works. */
 static void on_toggle_row_clicked(lv_event_t *event)
 {
     auto *sw = static_cast<lv_obj_t *>(lv_event_get_user_data(event));
@@ -360,24 +468,15 @@ static void on_toggle_row_clicked(lv_event_t *event)
     lv_obj_send_event(sw, LV_EVENT_VALUE_CHANGED, nullptr);
 }
 
-static lv_obj_t *add_toggle_row(lv_obj_t *parent, const char *text, lv_event_cb_t cb, void *user)
+static lv_obj_t *add_toggle_row(lv_obj_t *parent, const char *icon, const char *text,
+                                lv_event_cb_t cb, void *user, lv_obj_t **icon_out,
+                                lv_obj_t **sub_out)
 {
-    lv_obj_t *row = lv_obj_create(parent);
-    lv_obj_remove_style_all(row);
-    lv_obj_set_size(row, PANEL_WIDTH, TOUCH_MIN);
-    lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-
-    lv_obj_t *label = lv_label_create(row);
-    lv_label_set_text(label, text);
-    lv_obj_set_style_text_font(label, &font_face_text_32, 0);
-    lv_obj_set_style_text_color(label, lv_color_white(), 0);
+    lv_obj_t *row = add_qs_row(parent, icon, text, icon_out, sub_out);
 
     lv_obj_t *sw = lv_switch_create(row);
-    lv_obj_set_size(sw, 72, 40);
-    lv_obj_set_style_bg_color(sw, lv_color_hex(TRACK), LV_PART_MAIN);
+    lv_obj_set_size(sw, 64, 36);
+    lv_obj_set_style_bg_color(sw, lv_color_hex(0x2C2C2E), LV_PART_MAIN);
     lv_obj_set_style_bg_color(sw, lv_color_hex(ACCENT),
                               static_cast<lv_style_selector_t>(LV_PART_INDICATOR) | LV_STATE_CHECKED);
     lv_obj_add_event_cb(sw, cb, LV_EVENT_VALUE_CHANGED, user);
@@ -408,11 +507,7 @@ void SquarelineDemo::on_face_gesture(lv_event_t *event)
         }
         break;
     case LV_DIR_BOTTOM:  // swipe down -> quick settings
-        if (self->_qs_panel != nullptr) {
-            self->refresh_overlays();
-            lv_obj_remove_flag(self->_qs_panel, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_move_foreground(self->_qs_panel);
-        }
+        self->show_quick_settings();
         break;
     /* Horizontal swipes page between the clock and the notification list, the
      * way a watch face pages to its notification stack. Over a card the drag
@@ -438,7 +533,7 @@ void SquarelineDemo::on_panel_gesture(lv_event_t *event)
     }
     const lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
     if (dir == LV_DIR_TOP || dir == LV_DIR_BOTTOM) {
-        hide_panel(static_cast<lv_obj_t *>(lv_event_get_target(event)));
+        self->close_quick_settings(true);
     }
 }
 
@@ -484,7 +579,7 @@ void SquarelineDemo::on_navwatch_click(lv_event_t *event)
 {
     auto *self = static_cast<SquarelineDemo *>(lv_event_get_user_data(event));
     if (self != nullptr) {
-        hide_panel(self->_qs_panel);
+        self->close_quick_settings(false);
     }
     if (!app_router_open("NavWatch")) {
         ESP_UTILS_LOGW("NavWatch is not installed");
@@ -493,42 +588,75 @@ void SquarelineDemo::on_navwatch_click(lv_event_t *event)
 
 // ---- overlay construction ----
 
+namespace {
+void anim_bg_opa_cb(void *obj, int32_t value)
+{
+    lv_obj_set_style_bg_opa(static_cast<lv_obj_t *>(obj), static_cast<lv_opa_t>(value), 0);
+}
+} // namespace
+
 void SquarelineDemo::build_quick_settings(lv_obj_t *screen)
 {
+    _qs_closing = false;
     _qs_panel = make_panel(screen);
     lv_obj_t *col = make_column(_qs_panel);
+    _qs_column = col;
+    /* The column's own taps belong to its rows; the backdrop handler below must
+     * only see taps on the black around them. */
+    lv_obj_remove_flag(col, LV_OBJ_FLAG_CLICKABLE);
 
-    _brightness_slider = lv_slider_create(col);
-    lv_obj_set_width(_brightness_slider, PANEL_WIDTH - 40);
-    /* The default slider is a ~10 px line with a small knob: hard to land on
-     * with a fingertip. A thick track plus a padded knob and an extended hit
-     * area make it a ~72 px tall target. */
-    lv_obj_set_height(_brightness_slider, 28);
-    lv_obj_set_style_pad_all(_brightness_slider, 8, LV_PART_KNOB);
-    lv_obj_set_ext_click_area(_brightness_slider, (TOUCH_MIN - 28) / 2);
+    /* Brightness: a card holding a thick slider. The default slider is a ~10 px
+     * line with a small knob: hard to land on with a fingertip. A thick track
+     * plus a padded knob and an extended hit area make it a ~72 px target. */
+    lv_obj_t *bright_card = lv_obj_create(col);
+    lv_obj_remove_style_all(bright_card);
+    style_qs_card(bright_card, false);
+    lv_obj_set_flex_flow(bright_card, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(bright_card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_t *sun = lv_obj_create(bright_card);
+    lv_obj_remove_style_all(sun);
+    lv_obj_set_size(sun, 18, 18);
+    lv_obj_set_style_radius(sun, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_width(sun, 3, 0);
+    lv_obj_set_style_border_color(sun, lv_color_hex(ACCENT), 0);
+    lv_obj_set_style_bg_color(sun, lv_color_hex(ACCENT), 0);
+    lv_obj_set_style_bg_opa(sun, LV_OPA_40, 0);
+    lv_obj_set_style_margin_left(sun, 6, 0);
+    lv_obj_set_style_margin_right(sun, 6, 0);
+    lv_obj_remove_flag(sun, LV_OBJ_FLAG_CLICKABLE);
+
+    _brightness_slider = lv_slider_create(bright_card);
+    lv_obj_set_height(_brightness_slider, 24);
+    lv_obj_set_flex_grow(_brightness_slider, 1);
+    lv_obj_set_style_margin_right(_brightness_slider, 8, 0);
+    lv_obj_set_style_pad_all(_brightness_slider, 6, LV_PART_KNOB);
+    lv_obj_set_ext_click_area(_brightness_slider, (TOUCH_MIN - 24) / 2);
     /* Floor matches screen_wake's MIN_BRIGHTNESS. It only accepts a lit value at
      * or above that, so a slider able to reach 5 would be silently overwritten
      * with the previous setting on the first dim -> lit cycle. */
     lv_slider_set_range(_brightness_slider, 20, 100);
     lv_slider_set_value(_brightness_slider, bsp_display_brightness_get(), LV_ANIM_OFF);
-    lv_obj_set_style_bg_color(_brightness_slider, lv_color_hex(TRACK), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(_brightness_slider, lv_color_hex(0x2C2C2E), LV_PART_MAIN);
     lv_obj_set_style_bg_color(_brightness_slider, lv_color_hex(ACCENT), LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(_brightness_slider, lv_color_hex(ACCENT), LV_PART_KNOB);
+    lv_obj_set_style_bg_color(_brightness_slider, lv_color_white(), LV_PART_KNOB);
     lv_obj_add_event_cb(_brightness_slider, on_brightness_slider, LV_EVENT_VALUE_CHANGED, this);
 
-    _wifi_switch = add_toggle_row(col, "Wi-Fi", on_wifi_switch, this);
-    _ble_switch = add_toggle_row(col, "Bluetooth", on_ble_switch, this);
+    _wifi_switch = add_toggle_row(col, LV_SYMBOL_WIFI, "Wi-Fi", on_wifi_switch, this,
+                                  &_wifi_icon, &_wifi_sub);
+    _ble_switch = add_toggle_row(col, LV_SYMBOL_BLUETOOTH, "Bluetooth", on_ble_switch, this,
+                                 &_ble_icon, &_ble_sub);
 
-    lv_obj_t *button = lv_button_create(col);
-    lv_obj_set_size(button, 220, TOUCH_MIN);
-    lv_obj_set_style_radius(button, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(button, lv_color_hex(ACCENT), 0);
-    lv_obj_t *label = lv_label_create(button);
-    lv_label_set_text(label, "NavWatch");
-    lv_obj_set_style_text_font(label, &font_face_text_32, 0);
-    lv_obj_set_style_text_color(label, lv_color_black(), 0);
-    lv_obj_center(label);
-    lv_obj_add_event_cb(button, on_navwatch_click, LV_EVENT_CLICKED, this);
+    /* Navigation, as a row like the others rather than a lone accent button. */
+    lv_obj_t *nav_sub = nullptr;
+    lv_obj_t *nav_icon = nullptr;
+    lv_obj_t *nav = add_qs_row(col, LV_SYMBOL_GPS, "Navigation", &nav_icon, &nav_sub);
+    lv_label_set_text_static(nav_sub, "Open NavWatch");
+    lv_obj_set_style_text_color(nav_icon, lv_color_hex(ACCENT), 0);
+    lv_obj_t *chevron = lv_label_create(nav);
+    lv_label_set_text_static(chevron, LV_SYMBOL_RIGHT);
+    lv_obj_set_style_text_font(chevron, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(chevron, lv_color_hex(SECONDARY), 0);
+    lv_obj_add_event_cb(nav, on_navwatch_click, LV_EVENT_CLICKED, this);
 
     lv_obj_add_event_cb(_qs_panel, on_panel_gesture, LV_EVENT_GESTURE, this);
     /* Tapping the empty part of the panel closes it. Without this a tap was
@@ -536,8 +664,84 @@ void SquarelineDemo::build_quick_settings(lv_obj_t *screen)
      * swipe, which is not how any other overlay on this watch closes. Child
      * widgets consume their own clicks, so this only fires on the backdrop. */
     lv_obj_add_event_cb(_qs_panel, [](lv_event_t *event) {
-        hide_panel(static_cast<lv_obj_t *>(lv_event_get_target(event)));
-    }, LV_EVENT_CLICKED, nullptr);
+        auto *self = static_cast<SquarelineDemo *>(lv_event_get_user_data(event));
+        if (self != nullptr && lv_event_get_target(event) == self->_qs_panel) {
+            self->close_quick_settings(true);
+        }
+    }, LV_EVENT_CLICKED, this);
+}
+
+void SquarelineDemo::show_quick_settings(void)
+{
+    if (_qs_panel == nullptr || _qs_column == nullptr) {
+        return;
+    }
+    refresh_overlays();
+    if (_brightness_slider != nullptr) {
+        lv_slider_set_value(_brightness_slider, bsp_display_brightness_get(), LV_ANIM_OFF);
+    }
+    const bool was_hidden = lv_obj_has_flag(_qs_panel, LV_OBJ_FLAG_HIDDEN);
+    _qs_closing = false;
+    lv_obj_remove_flag(_qs_panel, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(_qs_panel);
+    if (!can_animate()) {
+        lv_anim_delete(_qs_panel, anim_bg_opa_cb);
+        lv_anim_delete(_qs_column, anim_opa_cb);
+        lv_anim_delete(_qs_column, anim_translate_y_cb);
+        lv_obj_set_style_bg_opa(_qs_panel, LV_OPA_COVER, 0);
+        lv_obj_set_style_opa(_qs_column, LV_OPA_COVER, 0);
+        lv_obj_set_style_translate_y(_qs_column, 0, 0);
+        return;
+    }
+    /* From wherever a cut-short close had got to, or from the top. */
+    const int32_t bg_from = was_hidden ? 0 : static_cast<int32_t>(lv_obj_get_style_bg_opa(_qs_panel, LV_PART_MAIN));
+    const int32_t opa_from = was_hidden ? 0 : static_cast<int32_t>(lv_obj_get_style_opa(_qs_column, LV_PART_MAIN));
+    const int32_t y_from = was_hidden ? QS_SHIFT : lv_obj_get_style_translate_y(_qs_column, LV_PART_MAIN);
+    animate(_qs_panel, anim_bg_opa_cb, bg_from, LV_OPA_COVER, QS_IN_MS, lv_anim_path_ease_out);
+    animate(_qs_column, anim_opa_cb, opa_from, LV_OPA_COVER, QS_IN_MS, lv_anim_path_ease_out);
+    animate(_qs_column, anim_translate_y_cb, y_from, 0, QS_IN_MS, lv_anim_path_ease_out);
+}
+
+void SquarelineDemo::on_qs_closed(lv_anim_t *)
+{
+    auto *self = SquarelineDemo::requestInstance();
+    if (self == nullptr || !self->_qs_closing || self->_qs_panel == nullptr) {
+        return;
+    }
+    self->_qs_closing = false;
+    lv_obj_add_flag(self->_qs_panel, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_bg_opa(self->_qs_panel, LV_OPA_COVER, 0);
+    if (self->_qs_column != nullptr) {
+        lv_obj_set_style_opa(self->_qs_column, LV_OPA_COVER, 0);
+        lv_obj_set_style_translate_y(self->_qs_column, 0, 0);
+    }
+}
+
+void SquarelineDemo::close_quick_settings(bool animated)
+{
+    if (_qs_panel == nullptr || lv_obj_has_flag(_qs_panel, LV_OBJ_FLAG_HIDDEN)) {
+        return;
+    }
+    if (!animated || !can_animate() || _qs_column == nullptr) {
+        lv_anim_delete(_qs_panel, anim_bg_opa_cb);
+        if (_qs_column != nullptr) {
+            lv_anim_delete(_qs_column, anim_opa_cb);
+            lv_anim_delete(_qs_column, anim_translate_y_cb);
+        }
+        _qs_closing = true;
+        on_qs_closed(nullptr);
+        return;
+    }
+    if (_qs_closing) {
+        return;
+    }
+    _qs_closing = true;
+    animate(_qs_panel, anim_bg_opa_cb, lv_obj_get_style_bg_opa(_qs_panel, LV_PART_MAIN), LV_OPA_TRANSP,
+            QS_OUT_MS, lv_anim_path_ease_in);
+    animate(_qs_column, anim_translate_y_cb, lv_obj_get_style_translate_y(_qs_column, LV_PART_MAIN),
+            QS_SHIFT, QS_OUT_MS, lv_anim_path_ease_in);
+    animate(_qs_column, anim_opa_cb, lv_obj_get_style_opa(_qs_column, LV_PART_MAIN), LV_OPA_TRANSP,
+            QS_OUT_MS, lv_anim_path_ease_in, on_qs_closed);
 }
 
 void SquarelineDemo::refresh_overlays(void)
@@ -552,12 +756,32 @@ void SquarelineDemo::refresh_overlays(void)
             lv_obj_remove_state(_wifi_switch, LV_STATE_CHECKED);
         }
     }
+    if (_wifi_sub != nullptr) {
+        const char *text = !snap.wifi_enabled ? "Off"
+                           : (snap.wifi_connected && snap.wifi_ssid[0] != '\0') ? snap.wifi_ssid
+                           : snap.wifi_connected ? "Connected" : "Not connected";
+        set_label_text(_wifi_sub, text);
+    }
+    if (_wifi_icon != nullptr) {
+        set_text_color(_wifi_icon, snap.wifi_enabled ? ACCENT : SECONDARY);
+    }
+
+    /* "Advertising" here is the radio switch itself (see ble_time_svc.hpp): on
+     * while a phone is linked too, so it drives the toggle exactly as before. */
+    const bool ble_on = ble_time_svc_is_advertising();
+    const bool connected = ble_on && ble_time_svc_is_connected();
     if (_ble_switch != nullptr) {
-        if (ble_time_svc_is_advertising()) {
+        if (ble_on) {
             lv_obj_add_state(_ble_switch, LV_STATE_CHECKED);
         } else {
             lv_obj_remove_state(_ble_switch, LV_STATE_CHECKED);
         }
+    }
+    if (_ble_sub != nullptr) {
+        set_label_text(_ble_sub, !ble_on ? "Off" : connected ? "Phone connected" : "Waiting for phone");
+    }
+    if (_ble_icon != nullptr) {
+        set_text_color(_ble_icon, ble_on ? ACCENT : SECONDARY);
     }
 }
 
@@ -593,6 +817,11 @@ bool SquarelineDemo::run(void)
     lv_label_set_text_static(_date_label, "");
     lv_obj_set_style_text_font(_date_label, &font_face_text_32, LV_PART_MAIN);
     lv_obj_set_style_text_color(_date_label, lv_color_hex(ACCENT), LV_PART_MAIN);
+    /* lv_obj_align_to() places the object once and does not follow later size
+     * changes, so a content-sized label aligned while empty grew off to the
+     * right of centre. A fixed-width, centre-aligned box stays put. */
+    lv_obj_set_width(_date_label, 380);
+    lv_obj_set_style_text_align(_date_label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
     lv_obj_align_to(_date_label, _time_label, LV_ALIGN_OUT_TOP_MID, 0, -6);
 
     _battery_label = lv_label_create(screen);
@@ -611,14 +840,13 @@ bool SquarelineDemo::run(void)
     lv_obj_align(_runtime_label, LV_ALIGN_BOTTOM_MID, 0, -40);
     lv_obj_add_flag(_runtime_label, LV_OBJ_FLAG_HIDDEN);
 
-    // Small accent dot above the battery: shown only while Wi-Fi is connected.
-    _wifi_dot = lv_obj_create(screen);
-    lv_obj_remove_style_all(_wifi_dot);
-    lv_obj_set_size(_wifi_dot, 10, 10);
-    lv_obj_set_style_radius(_wifi_dot, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(_wifi_dot, lv_color_hex(ACCENT), 0);
-    lv_obj_set_style_bg_opa(_wifi_dot, LV_OPA_COVER, 0);
-    lv_obj_align(_wifi_dot, LV_ALIGN_BOTTOM_MID, 0, -120);
+    /* Wi-Fi glyph above the battery line, shown only while Wi-Fi is connected.
+     * It used to be a bare 10 px dot, which nobody could read as "Wi-Fi". */
+    _wifi_dot = lv_label_create(screen);
+    lv_label_set_text_static(_wifi_dot, LV_SYMBOL_WIFI);
+    lv_obj_set_style_text_font(_wifi_dot, &lv_font_montserrat_20, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_wifi_dot, lv_color_hex(ACCENT), LV_PART_MAIN);
+    lv_obj_align(_wifi_dot, LV_ALIGN_BOTTOM_MID, 0, -116);
     lv_obj_add_flag(_wifi_dot, LV_OBJ_FLAG_HIDDEN);
 
     build_quick_settings(screen);
@@ -649,7 +877,13 @@ void SquarelineDemo::refresh(void)
     if (_list_open && lv_tick_elaps(_list_touch_ms) >= _list_idle_ms) {
         close_notification_list();
     }
-    update_time(_time_label, _date_label);
+    const bool new_minute = update_time(_time_label, _date_label);
+    /* A small settle as the minute turns over, only on the full face with no
+     * list transition running, since those drive the same two properties. */
+    if (new_minute && !_compact && !_list_open && _phase == ListPhase::NONE && can_animate()) {
+        animate(_time_label, anim_translate_y_cb, 8, 0, 280, lv_anim_path_ease_out);
+        animate(_time_label, anim_opa_cb, LV_OPA_50, LV_OPA_COVER, 280, lv_anim_path_ease_out);
+    }
     update_status(_battery_label, _runtime_label, _wifi_dot, _compact);
     refresh_overlays();
     if (_list_shown) {
@@ -671,9 +905,7 @@ void SquarelineDemo::open_notification_list(bool short_look)
     _list_open = true;
     _list_touch_ms = lv_tick_get();
     _list_idle_ms = short_look ? NOTIF_SHORT_LOOK_MS : NOTIF_LIST_IDLE_MS;
-    if (_qs_panel != nullptr) {
-        hide_panel(_qs_panel);
-    }
+    close_quick_settings(false);
     /* Only jump to the top when the list is coming in: scrolling a list that is
      * already on screen would yank it out from under the finger. */
     if (_notif_list != nullptr && !_list_shown) {
@@ -693,7 +925,7 @@ void SquarelineDemo::close_notification_list(void)
 
 void SquarelineDemo::return_to_clock(void)
 {
-    hide_panel(_qs_panel);
+    close_quick_settings(true);
     close_notification_list();
 }
 
@@ -2031,6 +2263,17 @@ bool SquarelineDemo::close(void)
      * pointers are dropped so a notification arriving before the next run() only
      * updates the model instead of writing into freed objects. */
     drop_notification_widgets(false);
+    /* The quick settings panel goes with the screen too; run() builds a new one. */
+    _qs_closing = false;
+    _qs_panel = nullptr;
+    _qs_column = nullptr;
+    _wifi_switch = nullptr;
+    _ble_switch = nullptr;
+    _brightness_slider = nullptr;
+    _wifi_icon = nullptr;
+    _ble_icon = nullptr;
+    _wifi_sub = nullptr;
+    _ble_sub = nullptr;
     return true;
 }
 

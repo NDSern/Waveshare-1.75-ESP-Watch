@@ -1,6 +1,7 @@
 package com.capp
 
 import android.Manifest
+import android.animation.LayoutTransition
 import android.app.Activity
 import android.bluetooth.BluetoothManager
 import android.content.Intent
@@ -9,6 +10,7 @@ import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
+import android.text.TextUtils
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -42,6 +44,9 @@ class MainActivity : Activity() {
     private lateinit var pillText: TextView
     private lateinit var logView: TextView
     private lateinit var logScroll: ScrollView
+    private lateinit var logSummary: TextView
+    private lateinit var logToggle: TextView
+    private var logExpanded = false
     private lateinit var networkList: LinearLayout
     private lateinit var selectedView: TextView
     private lateinit var wifiStatusView: TextView
@@ -96,6 +101,9 @@ class MainActivity : Activity() {
             val content = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(20), dp(18), dp(20), dp(18))
+                // Cards that grow or shrink (Wi-Fi list, typing, the log) slide
+                // the cards below them instead of making them jump.
+                layoutTransition = smoothLayout()
                 addView(buildHeader())
                 addView(buildLinkCard())
                 addView(buildNavCard())
@@ -450,7 +458,34 @@ class MainActivity : Activity() {
     }
 
     private fun buildLogCard(): LinearLayout = card().apply {
-        addView(sectionLabel("ACTIVITY"))
+        // The log is for troubleshooting, so it stays folded to its newest line
+        // until asked for, and the page stays about the watch.
+        addView(LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(sectionLabel("ACTIVITY").apply {
+                layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+            })
+            logToggle = TextView(this@MainActivity).apply {
+                textSize = 13f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(color(R.color.accent))
+                setPadding(dp(12), 0, dp(4), dp(10))
+                setOnClickListener { setLogExpanded(!logExpanded) }
+            }
+            addView(logToggle)
+            setOnClickListener { setLogExpanded(!logExpanded) }
+        })
+        logSummary = TextView(this@MainActivity).apply {
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(color(R.color.text_secondary))
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(4), 0, dp(4), 0)
+            text = "Nothing yet"
+        }
+        addView(logSummary)
         logView = TextView(this@MainActivity).apply {
             textSize = 11.5f
             typeface = Typeface.MONOSPACE
@@ -466,12 +501,28 @@ class MainActivity : Activity() {
             addView(logView)
         }
         addView(logScroll)
+        setLogExpanded(false)
+    }
+
+    private fun setLogExpanded(expanded: Boolean) {
+        logExpanded = expanded
+        logToggle.text = if (expanded) "Hide" else "Show"
+        logSummary.visibility = if (expanded) View.GONE else View.VISIBLE
+        logScroll.visibility = if (expanded) View.VISIBLE else View.GONE
+        if (expanded) logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    /** Short fades and slides when a card's children appear, hide or resize. */
+    private fun smoothLayout(): LayoutTransition = LayoutTransition().apply {
+        enableTransitionType(LayoutTransition.CHANGING)
+        setDuration(180L)
     }
 
     private fun card(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         background = getDrawable(R.drawable.bg_card)
         setPadding(dp(18), dp(14), dp(18), dp(16))
+        layoutTransition = smoothLayout()
         layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10) }
     }
 
@@ -982,7 +1033,8 @@ class MainActivity : Activity() {
 
     private fun log(line: String) {
         logView.append("${clock.format(Date())}  $line\n")
-        logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+        logSummary.text = line
+        if (logExpanded) logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
     }
 
     private companion object {

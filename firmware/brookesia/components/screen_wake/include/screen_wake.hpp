@@ -16,6 +16,10 @@
  * DISPON (0x29) restores the last frame instantly, and the CST9217 is a separate
  * chip on its own reset (GPIO40), so touch stays fully operative while dark.
  *
+ * Lighting and darkening are faded on the brightness register: a wake rises
+ * over a fraction of a second, and an idle timeout first dims the panel for a
+ * few seconds (a touch brings it back) before fading it out and gating it.
+ *
  * Sleep In / Deep Standby were rejected deliberately: the BSP init sequence
  * carries 1200 ms of delays (0x2B and 0x11) and writes brightness 0xFF before
  * them, so every wake would cost ~1.4 s and flash the panel white.

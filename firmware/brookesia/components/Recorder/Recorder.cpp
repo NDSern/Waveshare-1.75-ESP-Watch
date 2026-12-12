@@ -20,6 +20,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "storage_service.h"
+#include "screen_wake.hpp"
 
 #ifdef ESP_UTILS_LOG_TAG
 #undef ESP_UTILS_LOG_TAG
@@ -40,6 +41,39 @@ constexpr size_t READ_SAMPLES = READ_FRAMES * TDM_CHANNELS;
 constexpr size_t OUTPUT_SAMPLES = READ_FRAMES * RECORD_CHANNELS;
 constexpr TickType_t WORKER_JOIN_TIMEOUT = pdMS_TO_TICKS(1500);
 constexpr int64_t WAV_CHECKPOINT_INTERVAL_US = 5 * 1000 * 1000;
+
+/* UI, in the watch-wide palette. */
+constexpr uint32_t REC_RED = 0xFF453A;
+constexpr uint32_t REC_CARD = 0x161618;
+constexpr uint32_t REC_CARD_PRESSED = 0x222226;
+constexpr uint32_t REC_RIM = 0x2C2C2E;
+constexpr uint32_t REC_TRACK = 0x1C1C1E;
+constexpr uint32_t REC_LEVEL = 0x30D158;
+constexpr uint32_t REC_TEXT_SECONDARY = 0x8E8E93;
+constexpr uint32_t REC_TEXT_MUTED = 0x636366;
+constexpr int REC_BUTTON = 124;
+constexpr int REC_DOT = 62;      /* idle: a red dot, the universal "record" mark */
+constexpr int REC_SQUARE = 40;   /* recording: a red rounded square, "stop" */
+constexpr int REC_PULSE_GROW = 36;
+constexpr uint32_t REC_PULSE_MS = 1300;
+
+void set_text_if_changed(lv_obj_t *label, const char *text)
+{
+    const char *now = lv_label_get_text(label);
+    if (now == nullptr || strcmp(now, text) != 0) {
+        lv_label_set_text(label, text);
+    }
+}
+
+void pulse_size_cb(void *obj, int32_t value)
+{
+    lv_obj_set_size(static_cast<lv_obj_t *>(obj), value, value);
+}
+
+void pulse_opa_cb(void *obj, int32_t value)
+{
+    lv_obj_set_style_border_opa(static_cast<lv_obj_t *>(obj), static_cast<lv_opa_t>(value), LV_PART_MAIN);
+}
 
 struct __attribute__((packed)) WavHeader {
     char riff[4] = {'R', 'I', 'F', 'F'};
@@ -186,46 +220,84 @@ bool Recorder::run()
     _time_label = lv_label_create(screen);
     lv_label_set_text(_time_label, "00:00");
     lv_obj_set_style_text_font(_time_label, &lv_font_montserrat_40, LV_PART_MAIN);
-    lv_obj_set_style_text_color(_time_label, lv_color_hex(0xFF4D67), LV_PART_MAIN);
-    lv_obj_align(_time_label, LV_ALIGN_TOP_MID, 0, 112);
+    lv_obj_set_style_text_color(_time_label, lv_color_white(), LV_PART_MAIN);
+    lv_obj_align(_time_label, LV_ALIGN_TOP_MID, 0, 108);
 
     _level_bar = lv_bar_create(screen);
-    lv_obj_set_size(_level_bar, 280, 16);
+    lv_obj_set_size(_level_bar, 220, 10);
     lv_bar_set_range(_level_bar, 0, 100);
     lv_bar_set_value(_level_bar, 0, LV_ANIM_OFF);
-    lv_obj_set_style_bg_color(_level_bar, lv_color_hex(0x24242C), LV_PART_MAIN);
-    lv_obj_set_style_bg_color(_level_bar, lv_color_hex(0x35D07F), LV_PART_INDICATOR);
-    lv_obj_align(_level_bar, LV_ALIGN_TOP_MID, 0, 180);
+    lv_obj_set_style_radius(_level_bar, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_radius(_level_bar, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(_level_bar, lv_color_hex(REC_TRACK), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(_level_bar, lv_color_hex(REC_LEVEL), LV_PART_INDICATOR);
+    lv_obj_set_style_anim_duration(_level_bar, 90, LV_PART_MAIN);
+    lv_obj_align(_level_bar, LV_ALIGN_TOP_MID, 0, 172);
 
+    /* Pulse ring behind the button, only animated while recording on a lit
+     * panel (updateUi starts and stops it). */
+    _pulse_ring = lv_obj_create(screen);
+    lv_obj_remove_style_all(_pulse_ring);
+    lv_obj_set_size(_pulse_ring, REC_BUTTON, REC_BUTTON);
+    lv_obj_set_style_radius(_pulse_ring, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_border_width(_pulse_ring, 3, LV_PART_MAIN);
+    lv_obj_set_style_border_color(_pulse_ring, lv_color_hex(REC_RED), LV_PART_MAIN);
+    lv_obj_set_style_border_opa(_pulse_ring, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_remove_flag(_pulse_ring, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_align(_pulse_ring, LV_ALIGN_CENTER, 0, 42);
+
+    /* The button is a dark disc with a rim; what it will do is drawn as a shape
+     * inside it (dot to record, square to stop) instead of the words REC and
+     * STOP, and the shape morphs between the two. */
     _record_button = lv_button_create(screen);
-    lv_obj_set_size(_record_button, 130, 130);
+    lv_obj_set_size(_record_button, REC_BUTTON, REC_BUTTON);
     lv_obj_set_style_radius(_record_button, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(_record_button, lv_color_hex(0xEA3152), LV_PART_MAIN);
-    lv_obj_set_style_shadow_color(_record_button, lv_color_hex(0xEA3152), LV_PART_MAIN);
-    lv_obj_set_style_shadow_width(_record_button, 22, LV_PART_MAIN);
-    lv_obj_set_style_shadow_opa(_record_button, LV_OPA_40, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(_record_button, lv_color_hex(REC_CARD), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(_record_button, lv_color_hex(REC_CARD_PRESSED), LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(_record_button, 4, LV_PART_MAIN);
+    lv_obj_set_style_border_color(_record_button, lv_color_hex(REC_RIM), LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(_record_button, 0, LV_PART_MAIN);
     lv_obj_align(_record_button, LV_ALIGN_CENTER, 0, 42);
     lv_obj_add_event_cb(_record_button, buttonEvent, LV_EVENT_CLICKED, this);
 
-    _record_button_label = lv_label_create(_record_button);
-    lv_label_set_text(_record_button_label, "REC");
-    lv_obj_set_style_text_font(_record_button_label, &lv_font_montserrat_28, LV_PART_MAIN);
-    lv_obj_center(_record_button_label);
+    _record_shape = lv_obj_create(_record_button);
+    lv_obj_remove_style_all(_record_shape);
+    lv_obj_set_size(_record_shape, REC_DOT, REC_DOT);
+    lv_obj_set_style_radius(_record_shape, REC_DOT / 2, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(_record_shape, lv_color_hex(REC_RED), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_record_shape, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_remove_flag(_record_shape, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_center(_record_shape);
+    {
+        static const lv_style_prop_t props[] = {
+            LV_STYLE_WIDTH, LV_STYLE_HEIGHT, LV_STYLE_RADIUS, LV_STYLE_PROP_INV,
+        };
+        static lv_style_transition_dsc_t trans;
+        static bool trans_ready = false;
+        if (!trans_ready) {
+            lv_style_transition_dsc_init(&trans, props, lv_anim_path_ease_out, 180, 0, nullptr);
+            trans_ready = true;
+        }
+        lv_obj_set_style_transition(_record_shape, &trans, LV_PART_MAIN);
+    }
+    _ui_active_shown = -1;
 
     _status_label = lv_label_create(screen);
     lv_label_set_text(_status_label, "Tap to record to SD card");
     lv_obj_set_width(_status_label, 330);
+    lv_obj_set_style_text_font(_status_label, &lv_font_montserrat_20, LV_PART_MAIN);
     lv_obj_set_style_text_align(_status_label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-    lv_obj_set_style_text_color(_status_label, lv_color_hex(0xB7BAC5), LV_PART_MAIN);
-    lv_obj_align(_status_label, LV_ALIGN_BOTTOM_MID, 0, -68);
+    lv_obj_set_style_text_color(_status_label, lv_color_hex(REC_TEXT_SECONDARY), LV_PART_MAIN);
+    lv_obj_align(_status_label, LV_ALIGN_BOTTOM_MID, 0, -70);
 
     _path_label = lv_label_create(screen);
     lv_label_set_text(_path_label, "");
     lv_label_set_long_mode(_path_label, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(_path_label, 300);
+    lv_obj_set_width(_path_label, 280);
+    lv_obj_set_style_text_font(_path_label, &lv_font_montserrat_16, LV_PART_MAIN);
     lv_obj_set_style_text_align(_path_label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-    lv_obj_set_style_text_color(_path_label, lv_color_hex(0x777B87), LV_PART_MAIN);
-    lv_obj_align(_path_label, LV_ALIGN_BOTTOM_MID, 0, -38);
+    lv_obj_set_style_text_color(_path_label, lv_color_hex(REC_TEXT_MUTED), LV_PART_MAIN);
+    lv_obj_align(_path_label, LV_ALIGN_BOTTOM_MID, 0, -42);
 
     _ui_timer = lv_timer_create(uiTimer, 100, this);
     updateUi();
@@ -273,7 +345,10 @@ void Recorder::destroyUi()
     _path_label = nullptr;
     _level_bar = nullptr;
     _record_button = nullptr;
-    _record_button_label = nullptr;
+    _record_shape = nullptr;
+    _pulse_ring = nullptr;
+    _pulse_running = false;
+    _ui_active_shown = -1;
 }
 
 bool Recorder::startRecording()
@@ -398,38 +473,37 @@ void Recorder::updateUi()
             RECORD_SAMPLE_RATE * RECORD_CHANNELS * (RECORD_BITS / 8);
         elapsed_seconds = bytes_per_second ? _pcm_bytes.load() / bytes_per_second : 0;
     }
+    /* Runs every 100 ms: only touch what actually changed, so an idle screen
+     * stops repainting the clock, the button and two labels ten times a
+     * second. */
     if (_time_label) {
-        lv_label_set_text_fmt(
-            _time_label,
-            "%02llu:%02llu",
-            static_cast<unsigned long long>(elapsed_seconds / 60),
-            static_cast<unsigned long long>(elapsed_seconds % 60)
-        );
+        char clock[24];
+        snprintf(clock, sizeof(clock), "%02llu:%02llu",
+                 static_cast<unsigned long long>(elapsed_seconds / 60),
+                 static_cast<unsigned long long>(elapsed_seconds % 60));
+        set_text_if_changed(_time_label, clock);
     }
     if (_level_bar) {
         const uint32_t peak_percent = std::min<uint32_t>(100, _peak.load() * 100 / 32767);
-        lv_bar_set_value(_level_bar, static_cast<int32_t>(peak_percent), LV_ANIM_ON);
+        if (lv_bar_get_value(_level_bar) != static_cast<int32_t>(peak_percent)) {
+            lv_bar_set_value(_level_bar, static_cast<int32_t>(peak_percent), LV_ANIM_ON);
+        }
         if (!active) {
             _peak.store(0);
         }
     }
-    if (_record_button_label) {
-        lv_label_set_text(_record_button_label, active ? "STOP" : "REC");
-    }
-    if (_record_button) {
-        lv_obj_set_style_bg_color(
-            _record_button,
-            active ? lv_color_hex(0xF5F5F5) : lv_color_hex(0xEA3152),
-            LV_PART_MAIN
-        );
-        if (_record_button_label) {
-            lv_obj_set_style_text_color(
-                _record_button_label,
-                active ? lv_color_hex(0xEA3152) : lv_color_white(),
-                LV_PART_MAIN
-            );
+    if (_record_shape && _ui_active_shown != (active ? 1 : 0)) {
+        _ui_active_shown = active ? 1 : 0;
+        const int side = active ? REC_SQUARE : REC_DOT;
+        lv_obj_set_size(_record_shape, side, side);
+        lv_obj_set_style_radius(_record_shape, active ? 10 : REC_DOT / 2, LV_PART_MAIN);
+        if (_time_label) {
+            lv_obj_set_style_text_color(_time_label,
+                                        active ? lv_color_hex(REC_RED) : lv_color_white(),
+                                        LV_PART_MAIN);
         }
     }
+    updatePulse(state == State::Recording);
     if (_status_label) {
         const char *status = "Tap to record to SD card";
         switch (state) {
@@ -440,17 +514,48 @@ void Recorder::updateUi()
         case State::Error: status = "Recording failed"; break;
         case State::Idle: default: break;
         }
-        lv_label_set_text(_status_label, status);
+        set_text_if_changed(_status_label, status);
     }
     if (_path_label) {
         if (state == State::Error) {
-            lv_label_set_text(_path_label, esp_err_to_name(_last_error.load()));
+            set_text_if_changed(_path_label, esp_err_to_name(_last_error.load()));
         } else if (_worker_stopped.load() && _last_path[0]) {
-            lv_label_set_text(_path_label, base_name(_last_path));
+            set_text_if_changed(_path_label, base_name(_last_path));
         } else {
-            lv_label_set_text(_path_label, "24 kHz / 16-bit / stereo WAV");
+            set_text_if_changed(_path_label, "24 kHz / 16-bit / stereo WAV");
         }
     }
+}
+
+void Recorder::updatePulse(bool recording)
+{
+    if (_pulse_ring == nullptr) {
+        return;
+    }
+    const bool want = recording && brookesia::screen_wake::is_screen_on();
+    if (want == _pulse_running) {
+        return;
+    }
+    _pulse_running = want;
+    lv_anim_delete(_pulse_ring, pulse_size_cb);
+    lv_anim_delete(_pulse_ring, pulse_opa_cb);
+    if (!want) {
+        pulse_size_cb(_pulse_ring, REC_BUTTON);
+        pulse_opa_cb(_pulse_ring, LV_OPA_TRANSP);
+        return;
+    }
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, _pulse_ring);
+    lv_anim_set_duration(&a, REC_PULSE_MS);
+    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_exec_cb(&a, pulse_size_cb);
+    lv_anim_set_values(&a, REC_BUTTON, REC_BUTTON + REC_PULSE_GROW);
+    lv_anim_start(&a);
+    lv_anim_set_exec_cb(&a, pulse_opa_cb);
+    lv_anim_set_values(&a, LV_OPA_80, LV_OPA_TRANSP);
+    lv_anim_start(&a);
 }
 
 void Recorder::recordTask(void *arg)

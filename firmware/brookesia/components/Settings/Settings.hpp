@@ -71,6 +71,8 @@ namespace esp_brookesia::apps
         static Settings *_instance;
         lv_obj_t *page_root;
         lv_obj_t *list1;
+        /* Root list scroll offset, kept while a sub-page is open. */
+        int32_t root_scroll_y = 0;
         lv_style_t style_list;
         lv_style_t style_list_btn;
         lv_style_t style_list_text;

@@ -275,9 +275,153 @@ void restore_lit_timers()
     }
 }
 
+/* Brightness fades.
+ *
+ * A wake used to jump straight to the user's level and an idle timeout cut the
+ * panel to black on the next frame. Both read as a glitch on an AMOLED, where
+ * black is truly off. Now a wake rises over WAKE_FADE_MS, and an idle timeout
+ * first dims to DIM_PERCENT of the user's level for DIM_HOLD_MS (a touch in that
+ * window brings it straight back), then fades out over SLEEP_FADE_MS before the
+ * panel is gated.
+ *
+ * Only the 0x51 brightness register changes, so a fade costs a dozen short QSPI
+ * commands and no rendering at all. */
+constexpr uint32_t WAKE_FADE_MS = 180;
+constexpr uint32_t DIM_FADE_MS = 300;
+constexpr uint32_t UNDIM_FADE_MS = 150;
+constexpr uint32_t SLEEP_FADE_MS = 220;
+constexpr uint32_t DIM_HOLD_MS = 3000;
+constexpr int DIM_PERCENT = 35;
+constexpr int DIM_FLOOR = 8;
+constexpr uint32_t FADE_STEP_MS = 15;
+
+enum class FadeDone : uint8_t { NOTHING, GO_DARK };
+
+lv_timer_t *s_fade_timer = nullptr;
+int s_fade_from = 0;
+int s_fade_to = 0;
+uint32_t s_fade_start = 0;
+uint32_t s_fade_ms = 0;
+FadeDone s_fade_done = FadeDone::NOTHING;
+/* Idle dim stage: lit, but at a reduced level, waiting to go dark. */
+bool s_dimmed = false;
+bool s_sleep_fading = false;
+
+void set_screen_on_now(bool on, const char *reason);
+
+void stop_fade()
+{
+    if (s_fade_timer != nullptr) {
+        lv_timer_delete(s_fade_timer);
+        s_fade_timer = nullptr;
+    }
+    s_fade_done = FadeDone::NOTHING;
+}
+
+void fade_step_cb(lv_timer_t *)
+{
+    const uint32_t elapsed = lv_tick_elaps(s_fade_start);
+    if (elapsed >= s_fade_ms) {
+        bsp_display_brightness_set(s_fade_to);
+        const FadeDone done = s_fade_done;
+        stop_fade();
+        if (done == FadeDone::GO_DARK) {
+            s_sleep_fading = false;
+            set_screen_on_now(false, "idle");
+        }
+        return;
+    }
+    /* Ease out: most of the change lands early, which is how a light coming
+     * on (or going down) looks natural to the eye. */
+    const int32_t t = static_cast<int32_t>((elapsed * 1024U) / s_fade_ms);
+    const int32_t inv = 1024 - t;
+    const int32_t eased = 1024 - (inv * inv) / 1024;
+    const int level = s_fade_from + ((s_fade_to - s_fade_from) * eased) / 1024;
+    bsp_display_brightness_set(level);
+}
+
+void fade_brightness(int from, int to, uint32_t duration_ms, FadeDone done)
+{
+    stop_fade();
+    if (duration_ms == 0 || from == to) {
+        bsp_display_brightness_set(to);
+        if (done == FadeDone::GO_DARK) {
+            s_sleep_fading = false;
+            set_screen_on_now(false, "idle");
+        }
+        return;
+    }
+    bsp_display_brightness_set(from);
+    s_fade_from = from;
+    s_fade_to = to;
+    s_fade_ms = duration_ms;
+    s_fade_start = lv_tick_get();
+    s_fade_done = done;
+    s_fade_timer = lv_timer_create(fade_step_cb, FADE_STEP_MS, nullptr);
+    if (s_fade_timer == nullptr) {
+        bsp_display_brightness_set(to);
+        if (done == FadeDone::GO_DARK) {
+            s_sleep_fading = false;
+            set_screen_on_now(false, "idle");
+        }
+    }
+}
+
+/* Records the user's lit level before anything lowers it. While a cap is active
+ * the lit value is the cap, not the user's setting; capturing it would silently
+ * lower that setting for good. */
+void capture_user_brightness()
+{
+    const int current = bsp_display_brightness_get();
+    if (current >= MIN_BRIGHTNESS && s_brightness_cap >= 100) {
+        s_brightness = current;
+    }
+}
+
+int dim_level()
+{
+    const int lit = capped_brightness(s_brightness);
+    int level = lit * DIM_PERCENT / 100;
+    if (level < DIM_FLOOR) {
+        level = DIM_FLOOR;
+    }
+    return level < lit ? level : lit;
+}
+
+void begin_dim()
+{
+    capture_user_brightness();
+    s_dimmed = true;
+    s_sleep_fading = false;
+    fade_brightness(bsp_display_brightness_get(), dim_level(), DIM_FADE_MS, FadeDone::NOTHING);
+}
+
+void cancel_dim()
+{
+    if (!s_dimmed) {
+        return;
+    }
+    s_dimmed = false;
+    s_sleep_fading = false;
+    fade_brightness(bsp_display_brightness_get(), capped_brightness(s_brightness),
+                    UNDIM_FADE_MS, FadeDone::NOTHING);
+}
+
+void begin_sleep_fade()
+{
+    s_sleep_fading = true;
+    fade_brightness(bsp_display_brightness_get(), 0, SLEEP_FADE_MS, FadeDone::GO_DARK);
+}
+
 void set_screen_on_now(bool on, const char *reason)
 {
     if (s_screen_on == on) {
+        /* A wake request during the idle dim (a notification, a gesture) is a
+         * reason to look: restore full brightness and restart the idle clock. */
+        if (on && s_dimmed) {
+            lv_display_trigger_activity(s_display);
+            cancel_dim();
+        }
         return;
     }
 
@@ -299,7 +443,13 @@ void set_screen_on_now(bool on, const char *reason)
         // Unblank first and only then apply brightness: a lit panel at the
         // previous level would show the very flash the render was meant to hide.
         set_panel_gated(false);
-        bsp_display_brightness_set(capped_brightness(s_brightness));
+        stop_fade();
+        s_dimmed = false;
+        s_sleep_fading = false;
+        {
+            const int lit = capped_brightness(s_brightness);
+            fade_brightness(lit / 5, lit, WAKE_FADE_MS, FadeDone::NOTHING);
+        }
         lv_display_trigger_activity(s_display);
         set_touch_period(TOUCH_PERIOD_LIT_MS);
         if (s_touch != nullptr) {
@@ -329,12 +479,14 @@ void set_screen_on_now(bool on, const char *reason)
         s_warmup_samples = SHAKE_WARMUP_SAMPLES;
         ESP_LOGI(TAG, "Screen wake: %s", reason);
     } else {
-        const int current = bsp_display_brightness_get();
-        // While a cap is active the lit value is the cap, not the user's
-        // setting; capturing it would silently lower that setting for good.
-        if (current >= MIN_BRIGHTNESS && s_brightness_cap >= 100) {
-            s_brightness = current;
+        stop_fade();
+        /* A dimmed or fading panel is below the user's level; their level was
+         * already captured when the dim began. */
+        if (!s_dimmed && !s_sleep_fading) {
+            capture_user_brightness();
         }
+        s_dimmed = false;
+        s_sleep_fading = false;
         // Darken before gating so the panel never unblanks at full brightness,
         // then stop the scan-out: brightness 0 alone still refreshes GRAM.
         bsp_display_brightness_set(0);
@@ -628,11 +780,23 @@ void monitor_cb(lv_timer_t *timer)
     }
 
     if (s_screen_on) {
-        if (!s_keep_awake.load() && lv_display_get_inactive_time(s_display) >= IDLE_TIMEOUT_MS) {
+        const uint32_t inactive = lv_display_get_inactive_time(s_display);
+        if (s_dimmed) {
+            /* A touch (or keep-awake) during the dim brings the panel back; a
+             * fade to dark already under way is cancelled the same way. */
+            if (s_keep_awake.load() || inactive < IDLE_TIMEOUT_MS) {
+                cancel_dim();
+            } else if (!s_sleep_fading && inactive >= IDLE_TIMEOUT_MS + DIM_HOLD_MS) {
+                if (s_idle_dim_predicate == nullptr || s_idle_dim_predicate()) {
+                    begin_sleep_fade();
+                } else {
+                    cancel_dim();
+                }
+            }
+        } else if (!s_keep_awake.load() && inactive >= IDLE_TIMEOUT_MS) {
             // Only consulted at the boundary, so the idle path stays cheap.
             if (s_idle_dim_predicate == nullptr || s_idle_dim_predicate()) {
-                set_screen_on_now(false, "idle");
-                return;
+                begin_dim();
             }
         }
         // Shake while lit only matters to apps that registered a handler, so
@@ -793,6 +957,16 @@ void set_brightness_cap(int pct)
     if (!s_screen_on) {
         return;
     }
+    if (s_dimmed) {
+        /* The dim level follows the cap on its own; lifting the cap now must
+         * not jump a dimmed panel back to full. */
+        if (!s_sleep_fading && bsp_display_brightness_get() > dim_level()) {
+            fade_brightness(bsp_display_brightness_get(), dim_level(), UNDIM_FADE_MS,
+                            FadeDone::NOTHING);
+        }
+        return;
+    }
+    stop_fade();
 
     const int current = bsp_display_brightness_get();
     if (pct < current) {
