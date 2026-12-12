@@ -38,6 +38,7 @@
 #include "chat_history.h"
 #include "display_perf_monitor.hpp"
 #include "ui_motion_boost.hpp"
+#include "ui_screen_transition.hpp"
 #include "esp_brookesia_app_squareline_demo.hpp"
 
 #include "motion_service.hpp"
@@ -1172,6 +1173,8 @@ extern "C" void app_main(void)
     {
         LvLockGuard gui_guard;
         ui_motion_boost_start(display);
+        /* Fades each new screen in from black instead of a hard cut. */
+        ui_screen_transition_start(display);
     }
 
 #if CONFIG_BROOKESIA_DISPLAY_PERF_LOG
