@@ -55,6 +55,57 @@ constexpr lv_opa_t BATTERY_RING_OPA = LV_OPA_60;
  * blended to 1.31:1 - effectively off, which made the ring look like it was
  * flashing rather than pulsing. */
 constexpr lv_opa_t BATTERY_RING_PULSE_DIM = LV_OPA_50;
+/* Ring pulses ease between levels instead of switching. A change of the ring's
+ * opacity repaints its whole 464 px box, so the eased value is snapped to steps
+ * of this size and only written when it moves to a new step: a handful of
+ * repaints per pulse rather than one per frame. */
+constexpr int32_t BATTERY_RING_OPA_STEP = 16;
+/* The timer alert's dim and undim, eased over most of its 500 ms half cycle. */
+constexpr uint32_t BATTERY_ALERT_EASE_MS = 300;
+
+void battery_ring_opa_anim_cb(void *obj, int32_t value)
+{
+    if (!brookesia::screen_wake::is_screen_on()) {
+        return;
+    }
+    auto *ring = static_cast<lv_obj_t *>(obj);
+    int32_t snapped = (value + BATTERY_RING_OPA_STEP / 2) / BATTERY_RING_OPA_STEP * BATTERY_RING_OPA_STEP;
+    snapped = std::min<int32_t>(std::max<int32_t>(snapped, LV_OPA_TRANSP), LV_OPA_COVER);
+    if (snapped == lv_obj_get_style_arc_opa(ring, LV_PART_INDICATOR)) {
+        return;
+    }
+    lv_obj_set_style_arc_opa(ring, static_cast<lv_opa_t>(snapped), LV_PART_INDICATOR);
+}
+
+void battery_ring_flash_done(lv_anim_t *anim)
+{
+    /* Land exactly on the resting level, whatever step the last frame hit. */
+    auto *ring = static_cast<lv_obj_t *>(anim->var);
+    if (ring != nullptr) {
+        lv_obj_set_style_arc_opa(ring, BATTERY_RING_OPA, LV_PART_INDICATOR);
+    }
+}
+
+void animate_battery_ring_opa(lv_obj_t *ring, int32_t from, int32_t to, uint32_t duration,
+                              uint32_t playback, uint32_t repeat, lv_anim_completed_cb_t done)
+{
+    lv_anim_delete(ring, battery_ring_opa_anim_cb);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, ring);
+    lv_anim_set_exec_cb(&a, battery_ring_opa_anim_cb);
+    lv_anim_set_values(&a, from, to);
+    lv_anim_set_duration(&a, duration);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
+    if (playback > 0) {
+        lv_anim_set_reverse_duration(&a, playback);
+    }
+    lv_anim_set_repeat_count(&a, repeat);
+    if (done != nullptr) {
+        lv_anim_set_completed_cb(&a, done);
+    }
+    lv_anim_start(&a);
+}
 
 constexpr uint16_t AXP2101_I2C_ADDRESS = 0x34;
 constexpr uint8_t AXP2101_STATUS1_REG = 0x00;
@@ -331,17 +382,10 @@ public:
         if (!brookesia::screen_wake::is_screen_on() || !ensureBatteryRing()) {
             return;
         }
-        _battery_flash_total = static_cast<uint16_t>(pulses) * 2;
-        _battery_flash_step = 0;
-        applyBatteryFlashStep();
-        if (_battery_flash_timer == nullptr) {
-            _battery_flash_timer = lv_timer_create(
-                onBatteryFlashTick, BATTERY_FLASH_HALF_PERIOD_MS, this
-            );
-        } else {
-            lv_timer_reset(_battery_flash_timer);
-            lv_timer_resume(_battery_flash_timer);
-        }
+        /* Up to full and back, eased, once per pulse. */
+        animate_battery_ring_opa(_battery_ring, BATTERY_RING_OPA, LV_OPA_COVER,
+                                 BATTERY_FLASH_HALF_PERIOD_MS, BATTERY_FLASH_HALF_PERIOD_MS,
+                                 pulses, battery_ring_flash_done);
     }
 
     bool getSnapshot(Snapshot &snapshot)
@@ -1137,40 +1181,6 @@ private:
     }
 
     /* ---- notification flash ------------------------------------------- */
-    static void onBatteryFlashTick(lv_timer_t *timer)
-    {
-        auto *self = static_cast<Monitor *>(lv_timer_get_user_data(timer));
-        if (self != nullptr) {
-            self->advanceBatteryFlash();
-        }
-    }
-
-    /* Even half-periods are the lit half of a pulse, odd ones the normal ring.
-     * Must be called with the LVGL lock held (or from the LVGL task). */
-    void applyBatteryFlashStep()
-    {
-        if (_battery_ring == nullptr) {
-            return;
-        }
-        const lv_opa_t opa = (_battery_flash_step % 2 == 0) ? LV_OPA_COVER : BATTERY_RING_OPA;
-        lv_obj_set_style_arc_opa(_battery_ring, opa, LV_PART_INDICATOR);
-    }
-
-    void advanceBatteryFlash()
-    {
-        /* A panel going dark or a stop() removes the reason to keep animating. */
-        if (_battery_ring == nullptr || !brookesia::screen_wake::is_screen_on()) {
-            stopBatteryFlash();
-            return;
-        }
-        ++_battery_flash_step;
-        if (_battery_flash_step >= _battery_flash_total) {
-            stopBatteryFlash();
-            return;
-        }
-        applyBatteryFlashStep();
-    }
-
     /* The timer alert pulses the ring from its own blink timer, so that the
      * arc outside the digits and this outermost stroke dim on the same frame.
      * Driving it from a second timer here put the two on independent phases:
@@ -1192,9 +1202,12 @@ public:
             _battery_ring_pulse_owned = true;
             stopBatteryFlash();
         }
-        lv_obj_set_style_arc_opa(_battery_ring,
+        /* Ease from wherever the ring is toward the new level, so the pulse
+         * breathes instead of blinking. */
+        animate_battery_ring_opa(_battery_ring,
+                                 lv_obj_get_style_arc_opa(_battery_ring, LV_PART_INDICATOR),
                                  dim ? BATTERY_RING_PULSE_DIM : LV_OPA_COVER,
-                                 LV_PART_INDICATOR);
+                                 BATTERY_ALERT_EASE_MS, 0, 1, nullptr);
     }
 
     void clearBatteryRingPulse()
@@ -1204,6 +1217,7 @@ public:
         }
         _battery_ring_pulse_owned = false;
         if (_battery_ring != nullptr) {
+            lv_anim_delete(_battery_ring, battery_ring_opa_anim_cb);
             lv_obj_set_style_arc_opa(_battery_ring, BATTERY_RING_OPA, LV_PART_INDICATOR);
         }
     }
@@ -1212,12 +1226,8 @@ private:
     void stopBatteryFlash()
     {
         if (_battery_ring != nullptr) {
+            lv_anim_delete(_battery_ring, battery_ring_opa_anim_cb);
             lv_obj_set_style_arc_opa(_battery_ring, BATTERY_RING_OPA, LV_PART_INDICATOR);
-        }
-        _battery_flash_total = 0;
-        _battery_flash_step = 0;
-        if (_battery_flash_timer != nullptr) {
-            lv_timer_pause(_battery_flash_timer);
         }
     }
 
@@ -1251,14 +1261,7 @@ private:
 
     void delBatteryRing()
     {
-        /* The flash timer would otherwise outlive the widget it animates and be
-         * paused on an object that no longer exists after a stop/start cycle. */
-        if (_battery_flash_timer != nullptr) {
-            lv_timer_delete(_battery_flash_timer);
-            _battery_flash_timer = nullptr;
-        }
-        _battery_flash_total = 0;
-        _battery_flash_step = 0;
+        /* Deleting the ring also deletes any pulse animation on it. */
         if (_battery_ring != nullptr) {
             lv_obj_delete(_battery_ring);
             _battery_ring = nullptr;
@@ -1335,11 +1338,6 @@ private:
     int _battery_ring_percent = -1;
     bool _battery_ring_charging = false;
     bool _battery_ring_stale = true;
-    /* Notification cue state. The timer runs on the LVGL task, like the widgets
-     * it animates; it is left paused between bursts rather than recreated. */
-    lv_timer_t *_battery_flash_timer = nullptr;
-    uint16_t _battery_flash_total = 0;
-    uint16_t _battery_flash_step = 0;
     bool _battery_ring_pulse_owned = false;
     i2c_master_dev_handle_t _pmu_device = nullptr;
     esp_event_handler_instance_t _wifi_event_instance = nullptr;
