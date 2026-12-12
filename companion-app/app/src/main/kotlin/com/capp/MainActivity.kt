@@ -2,12 +2,8 @@ package com.capp
 
 import android.Manifest
 import android.app.Activity
-import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
-import android.content.BroadcastReceiver
-import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Typeface
@@ -90,17 +86,6 @@ class MainActivity : Activity() {
     private var writingField = false
     private val clock = SimpleDateFormat("HH:mm:ss", Locale.US)
 
-    /** Bond completion arrives as a broadcast, not a GATT callback. */
-    private val bondReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            when (intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)) {
-                BluetoothDevice.BOND_BONDED -> link?.onBonded()
-                BluetoothDevice.BOND_NONE -> link?.onBondFailed()
-                else -> Unit
-            }
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -153,7 +138,8 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
-        registerReceiver(bondReceiver, IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED))
+        // Bond results are handled inside WatchLink, so pairing finishes even
+        // when this screen is not open.
         WatchLinkHolder.addStatusListener(statusListener)
         // The watch now asks the phone to type its Wi-Fi password (there is no
         // on-watch keyboard), so the link has to come up without a manual tap.
@@ -179,7 +165,6 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() {
-        unregisterReceiver(bondReceiver)
         WatchLinkHolder.removeStatusListener(statusListener)
         // The Activity is going away; the service keeps the session, so drop the
         // UI-bound listener rather than letting it write to dead Views.

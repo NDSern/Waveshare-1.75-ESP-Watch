@@ -537,25 +537,7 @@ bool SquarelineDemo::run(void)
     /* Built after the clock rows so the cards draw above them. */
     build_notification_list(screen);
 
-    /* Unread badge: accent pill with the count at 12 o'clock, above the date.
-     * The visible pill is 84 x 48; the hit area is extended to >= 72 px tall.
-     * At y 46..94 the bezel chord is > 280 px, so it sits well inside. */
-    _notif_badge = lv_obj_create(screen);
-    lv_obj_remove_style_all(_notif_badge);
-    lv_obj_set_size(_notif_badge, BADGE_W, BADGE_H);
-    lv_obj_align(_notif_badge, LV_ALIGN_TOP_MID, 0, BADGE_Y);
-    lv_obj_set_style_radius(_notif_badge, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(_notif_badge, lv_color_hex(ACCENT), 0);
-    lv_obj_set_style_bg_opa(_notif_badge, LV_OPA_COVER, 0);
-    lv_obj_remove_flag(_notif_badge, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(_notif_badge, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_ext_click_area(_notif_badge, (TOUCH_MIN - BADGE_H) / 2 + 4);
-    lv_obj_add_event_cb(_notif_badge, on_badge_clicked, LV_EVENT_CLICKED, this);
-    _notif_badge_label = lv_label_create(_notif_badge);
-    lv_obj_set_style_text_font(_notif_badge_label, &font_face_text_32, 0);
-    lv_obj_set_style_text_color(_notif_badge_label, lv_color_black(), 0);
-    lv_obj_center(_notif_badge_label);
-    lv_obj_add_flag(_notif_badge, LV_OBJ_FLAG_HIDDEN);
+    build_notification_badge(screen);
     /* Cards the model has been holding while the face was closed. */
     render_model();
     /* The list can already be up when the face is reopened (it dismissed another
@@ -1118,7 +1100,7 @@ void SquarelineDemo::remove_record_at(size_t index)
     --_notif_model_n;
 }
 
-void SquarelineDemo::upsert_notification(uint32_t key, const char *app, const char *title,
+bool SquarelineDemo::upsert_notification(uint32_t key, const char *app, const char *title,
                                          const char *text, const uint8_t *icon)
 {
     const char *safe_app = app != nullptr ? app : "";
@@ -1146,7 +1128,7 @@ void SquarelineDemo::upsert_notification(uint32_t key, const char *app, const ch
         if (_notif_list != nullptr) {
             rebuild_cards();
         }
-        return;
+        return false;
     }
 
     /* New key: insert at the top, dropping the oldest beyond the cap. */
@@ -1194,6 +1176,19 @@ void SquarelineDemo::upsert_notification(uint32_t key, const char *app, const ch
          * with the badge showing it is still waiting. */
         open_notification_list(true);
     }
+    return true;
+}
+
+size_t SquarelineDemo::notification_keys(uint32_t *out, size_t cap) const
+{
+    if (out == nullptr) {
+        return 0;
+    }
+    size_t n = 0;
+    for (; n < _notif_model_n && n < cap; ++n) {
+        out[n] = _notif_records[n].key;
+    }
+    return n;
 }
 
 void SquarelineDemo::remove_notification(uint32_t key)
@@ -1351,6 +1346,29 @@ void SquarelineDemo::build_notification_list(lv_obj_t *screen)
     lv_obj_add_flag(_notif_count, LV_OBJ_FLAG_HIDDEN);
 }
 
+void SquarelineDemo::build_notification_badge(lv_obj_t *screen)
+{
+    /* Unread badge: accent pill with the count at 12 o'clock, above the date.
+     * The visible pill is 84 x 48; the hit area is extended to >= 72 px tall.
+     * At y 46..94 the bezel chord is > 280 px, so it sits well inside. */
+    _notif_badge = lv_obj_create(screen);
+    lv_obj_remove_style_all(_notif_badge);
+    lv_obj_set_size(_notif_badge, BADGE_W, BADGE_H);
+    lv_obj_align(_notif_badge, LV_ALIGN_TOP_MID, 0, BADGE_Y);
+    lv_obj_set_style_radius(_notif_badge, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(_notif_badge, lv_color_hex(ACCENT), 0);
+    lv_obj_set_style_bg_opa(_notif_badge, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(_notif_badge, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(_notif_badge, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(_notif_badge, (TOUCH_MIN - BADGE_H) / 2 + 4);
+    lv_obj_add_event_cb(_notif_badge, on_badge_clicked, LV_EVENT_CLICKED, this);
+    _notif_badge_label = lv_label_create(_notif_badge);
+    lv_obj_set_style_text_font(_notif_badge_label, &font_face_text_32, 0);
+    lv_obj_set_style_text_color(_notif_badge_label, lv_color_black(), 0);
+    lv_obj_center(_notif_badge_label);
+    lv_obj_add_flag(_notif_badge, LV_OBJ_FLAG_HIDDEN);
+}
+
 bool SquarelineDemo::back(void)
 {
     ESP_UTILS_LOGD("Back");
@@ -1361,15 +1379,24 @@ bool SquarelineDemo::back(void)
     return true;
 }
 
-bool SquarelineDemo::pause(void)
+void SquarelineDemo::drop_notification_widgets(bool delete_objects)
 {
-    /* Leaving the face for any reason (launcher, another app) destroys the
-     * cards, but the model survives: the phone's shade is still a real thing
-     * while the wrist is elsewhere, and run() re-renders it on return.
-     *
-     * The widget pointers are dropped here rather than in a later callback
-     * because the core recycles these objects on the screen change; keeping a
-     * stale pointer would have every notification write into freed memory. */
+    /* A drag or fly-off animation in progress refers to a card about to go. */
+    g_drag_card = nullptr;
+    g_pressed_card = nullptr;
+    if (delete_objects) {
+        /* Deleting the list deletes every card with it, and each icon frees its
+         * PSRAM through its own LV_EVENT_DELETE handler. */
+        if (_notif_list != nullptr) {
+            lv_obj_delete(_notif_list);
+        }
+        if (_notif_count != nullptr) {
+            lv_obj_delete(_notif_count);
+        }
+        if (_notif_badge != nullptr) {
+            lv_obj_delete(_notif_badge);
+        }
+    }
     for (size_t i = 0; i < NOTIF_MAX; ++i) {
         _notif_cards[i] = nullptr;
     }
@@ -1381,6 +1408,46 @@ bool SquarelineDemo::pause(void)
     _notif_badge_label = nullptr;
     /* Coming back to the face shows the clock, with the badge if cards wait. */
     _list_open = false;
+}
+
+bool SquarelineDemo::pause(void)
+{
+    /* Leaving the face for another app only pauses it: the core keeps this
+     * screen and later calls resume(), not run(). The cards are deleted here,
+     * while the pointers are still valid, and resume() builds them again from
+     * the model. Dropping the pointers without deleting the widgets used to
+     * leave the old list on the screen, frozen, with nothing able to update it.
+     *
+     * The model survives: the phone's shade is still a real thing while the
+     * wrist is elsewhere. */
+    drop_notification_widgets(true);
+    return true;
+}
+
+bool SquarelineDemo::resume(void)
+{
+    /* The core has loaded this app's screen again before calling resume(). The
+     * widgets created here are recorded by the core, like those from run(), and
+     * cleaned up on close. */
+    lv_obj_t *screen = lv_scr_act();
+    if (screen == nullptr) {
+        return true;
+    }
+    build_notification_list(screen);
+    build_notification_badge(screen);
+    /* Cards that arrived or changed while another app was in front. */
+    render_model();
+    refresh();
+    return true;
+}
+
+bool SquarelineDemo::close(void)
+{
+    /* On close the core deletes the screen and everything on it, sometimes only
+     * after the screen is unloaded, so the widgets must not be deleted here. The
+     * pointers are dropped so a notification arriving before the next run() only
+     * updates the model instead of writing into freed objects. */
+    drop_notification_widgets(false);
     return true;
 }
 

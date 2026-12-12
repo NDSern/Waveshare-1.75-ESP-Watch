@@ -877,6 +877,28 @@ bool on_watch_face()
     return active != nullptr && active->getId() == g_watch_face_id;
 }
 
+/* Keys the face held just before the last CLEAR, and when it arrived. The phone
+ * sends CLEAR followed by the whole shade every time the link comes back, so a
+ * card that reappears within this window is a re-sync of something the user has
+ * already been told about, not news. */
+uint32_t s_cleared_keys[esp_brookesia::apps::NOTIF_MAX];
+size_t s_cleared_count = 0;
+int64_t s_cleared_at_us = 0;
+constexpr int64_t RESYNC_WINDOW_US = 10 * 1000 * 1000;
+
+bool was_just_cleared(uint32_t key)
+{
+    if (s_cleared_count == 0 || esp_timer_get_time() - s_cleared_at_us > RESYNC_WINDOW_US) {
+        return false;
+    }
+    for (size_t i = 0; i < s_cleared_count; ++i) {
+        if (s_cleared_keys[i] == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* The BLE task parses the write; this runs on the LVGL task and owns every
  * widget, so nothing here can touch the ATT callback's buffers. */
 void poll_notification(lv_timer_t *)
@@ -888,7 +910,11 @@ void poll_notification(lv_timer_t *)
     bool has_icon = false;
     uint8_t op = BLE_TIME_SVC_NOTIFY_UPSERT;
     uint32_t key = 0;
-    bool got_any = false;
+    /* Only a card the user has not seen yet earns a wake or a ring flash. Edits,
+     * removals, clear-all and the re-sync after a reconnect change the list
+     * quietly: lighting the panel for each of those cost battery and showed
+     * nothing new. */
+    bool got_new = false;
     auto *face = esp_brookesia::apps::SquarelineDemo::requestInstance();
     /* Captured before any wake request below changes it. */
     const bool screen_was_on = brookesia::screen_wake::is_screen_on();
@@ -906,17 +932,22 @@ void poll_notification(lv_timer_t *)
          * that arrives while another app is in front is remembered and shows
          * when the user returns. */
         if (op == BLE_TIME_SVC_NOTIFY_CLEAR) {
+            s_cleared_count = face->notification_keys(s_cleared_keys,
+                                                      esp_brookesia::apps::NOTIF_MAX);
+            s_cleared_at_us = esp_timer_get_time();
             face->clear_notifications();
-            got_any = true;
             continue;
         }
         if (op == BLE_TIME_SVC_NOTIFY_REMOVE) {
             face->remove_notification(key);
-            got_any = true;
             continue;
         }
-        face->upsert_notification(key, app, title, text, has_icon ? icon : nullptr);
-        got_any = true;
+        const bool is_new =
+            face->upsert_notification(key, app, title, text, has_icon ? icon : nullptr);
+        if (!is_new || was_just_cleared(key)) {
+            continue;
+        }
+        got_new = true;
         /* The card has nowhere to go while another app is in front. Signal it
          * on the battery ring instead, the only actuator this board has, and
          * only when the user is actually looking at the screen. */
@@ -924,8 +955,8 @@ void poll_notification(lv_timer_t *)
             brookesia::system_status::flash_battery_ring(3);
         }
     }
-    if (got_any && on_face) {
-        // A notification is worth seeing even with the panel dark.
+    if (got_new && on_face) {
+        // A new notification is worth seeing even with the panel dark.
         brookesia::screen_wake::request_wake("notification");
     }
 }

@@ -12,7 +12,10 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -51,7 +54,15 @@ class WatchLink(
         var attempt: Int = 0,
     )
     /** A long read shares the queue so it cannot interleave with a write. */
-    private class Read(val uuid: java.util.UUID, val attempt: Int = 0)    private val main = Handler(Looper.getMainLooper())
+    private class Read(val uuid: java.util.UUID, val attempt: Int = 0)
+    /**
+     * Turning on notifications for one characteristic (a CCCD write). Queued like
+     * a write: Android runs one GATT operation at a time, and the old
+     * fire-and-forget loop issued six descriptor writes back to back, so all but
+     * the first were refused and NOTIFY_DISMISS, the last one, never subscribed.
+     */
+    private class Subscribe(val uuid: java.util.UUID)
+    private val main = Handler(Looper.getMainLooper())
     private val queue = ArrayDeque<Any>()
     private var busy = false
     private var gatt: BluetoothGatt? = null
@@ -63,6 +74,32 @@ class WatchLink(
     private var lanesGen = 0
     private var stateSeq = 0
     private var pendingAfterBond: Write? = null
+    /**
+     * The write currently on the air. Replayed after pairing when the watch
+     * rejected it as unauthenticated: on API 33+ writeCharacteristic(c, value, type)
+     * never sets c.value, so reading the value back from the characteristic
+     * replayed an empty or stale payload.
+     */
+    private var inFlight: Write? = null
+    /** Bond results for this watch, registered while the link is wanted. */
+    private var bondReceiverRegistered = false
+    private val bondReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context, intent: Intent) {
+            val dev: BluetoothDevice? = if (Build.VERSION.SDK_INT >= 33) {
+                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+            }
+            // Another accessory pairing must not replay or drop the watch's write.
+            if (dev == null || dev.address != device?.address) return
+            when (intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)) {
+                BluetoothDevice.BOND_BONDED -> onBonded()
+                BluetoothDevice.BOND_NONE -> onBondFailed()
+                else -> Unit
+            }
+        }
+    }
     /** One cache refresh per connection attempt, so a watch without FE0B cannot loop. */
     private var cacheRefreshed = false
     private var pendingScanAttempt = 0
@@ -77,6 +114,7 @@ class WatchLink(
 
     fun start() {
         wanted = true
+        registerBondReceiver()
         // The service and the Activity can both ask to connect, and start() used
         // to close and reopen a healthy link, which showed up as a connect /
         // disconnect loop in the Bluetooth log. Only a stopped link needs work;
@@ -91,6 +129,7 @@ class WatchLink(
 
     fun stop() {
         wanted = false
+        unregisterBondReceiver()
         main.removeCallbacksAndMessages(null)
         stopScan()
         gatt?.close()
@@ -578,12 +617,19 @@ class WatchLink(
                 }
                 backoffMs = INITIAL_BACKOFF_MS
                 set(Status.CONNECTED, "ready (MTU $mtuValue)")
-                subscribeNotify(g, service, WatchProtocol.WIFI_STATUS_UUID)
-                subscribeNotify(g, service, WatchProtocol.INPUT_TARGET_UUID)
-                subscribeNotify(g, service, WatchProtocol.SCAN_UUID)
-                subscribeNotify(g, service, WatchProtocol.NAV_CONTROL_UUID)
-                subscribeNotify(g, service, WatchProtocol.AUDIO_UPLOAD_UUID)
-                subscribeNotify(g, service, WatchProtocol.NOTIFY_DISMISS_UUID)
+                // Queued first, ahead of the clock sync and the reads below, so
+                // each CCCD write finishes before the next operation starts.
+                for (uuid in listOf(
+                    WatchProtocol.WIFI_STATUS_UUID,
+                    WatchProtocol.INPUT_TARGET_UUID,
+                    WatchProtocol.SCAN_UUID,
+                    WatchProtocol.NAV_CONTROL_UUID,
+                    WatchProtocol.AUDIO_UPLOAD_UUID,
+                    WatchProtocol.NOTIFY_DISMISS_UUID,
+                )) {
+                    queue.add(Subscribe(uuid))
+                }
+                drain()
                 syncTime()
                 requestWifiState()
                 requestWifiSsid()
@@ -598,23 +644,20 @@ class WatchLink(
             }
         }
 
-        /** Fire-and-forget subscribe; a failed one just means no notifications. */
-        private fun subscribeNotify(
+        override fun onDescriptorWrite(
             g: BluetoothGatt,
-            service: android.bluetooth.BluetoothGattService,
-            uuid: java.util.UUID,
+            descriptor: BluetoothGattDescriptor,
+            status: Int,
         ) {
-            val c = service.getCharacteristic(uuid) ?: return
-            g.setCharacteristicNotification(c, true)
-            val cccd = c.getDescriptor(CCCD_UUID) ?: return
-            if (Build.VERSION.SDK_INT >= 33) {
-                g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-            } else {
-                @Suppress("DEPRECATION")
-                run {
-                    cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    g.writeDescriptor(cccd)
+            main.post {
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    listener(
+                        this@WatchLink.status,
+                        "subscribe ${descriptor.characteristic.uuid} failed ($status)",
+                    )
                 }
+                busy = false
+                drain()
             }
         }
 
@@ -661,7 +704,11 @@ class WatchLink(
                     // Android holds the value on the descriptor write, but a
                     // characteristic write is lost, so keep it and replay.
                     busy = false
-                    pendingAfterBond = Write(c.uuid, c.value ?: ByteArray(0), true)
+                    val rejected = inFlight?.takeIf { it.uuid == c.uuid }
+                    inFlight = null
+                    if (rejected != null) {
+                        pendingAfterBond = Write(rejected.uuid, rejected.value, rejected.withResponse)
+                    }
                     device?.createBond()
                     return@post
                 }
@@ -674,6 +721,7 @@ class WatchLink(
                 if (!quiet) {
                     listener(this@WatchLink.status, if (status == BluetoothGatt.GATT_SUCCESS) "$name ok" else "$name failed ($status)")
                 }
+                inFlight = null
                 busy = false
                 drain()
             }
@@ -721,7 +769,31 @@ class WatchLink(
                 listener(status, "pairing failed; secured write dropped")
                 pendingAfterBond = null
             }
+            // The queue paused for the bond; let the rest of it go out.
+            busy = false
+            drain()
         }
+    }
+
+    private fun registerBondReceiver() {
+        if (bondReceiverRegistered) return
+        val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+        if (Build.VERSION.SDK_INT >= 33) {
+            context.registerReceiver(bondReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            context.registerReceiver(bondReceiver, filter)
+        }
+        bondReceiverRegistered = true
+    }
+
+    private fun unregisterBondReceiver() {
+        if (!bondReceiverRegistered) return
+        try {
+            context.unregisterReceiver(bondReceiver)
+        } catch (e: IllegalArgumentException) {
+            // Already gone; nothing to undo.
+        }
+        bondReceiverRegistered = false
     }
 
     /** Negotiated MTU, for route chunking in M2. */
@@ -788,6 +860,7 @@ class WatchLink(
 
     private fun clearQueue() {
         queue.clear()
+        inFlight = null
         busy = false
     }
 
@@ -798,6 +871,7 @@ class WatchLink(
         val uuid = when (item) {
             is Write -> item.uuid
             is Read -> item.uuid
+            is Subscribe -> item.uuid
             else -> return drain()
         }
         val c = g.getService(WatchProtocol.SERVICE_UUID)?.getCharacteristic(uuid)
@@ -807,6 +881,26 @@ class WatchLink(
         }
         busy = true
         armOperationWatchdog()
+        if (item is Subscribe) {
+            g.setCharacteristicNotification(c, true)
+            val cccd = c.getDescriptor(CCCD_UUID)
+            val started = cccd != null && if (Build.VERSION.SDK_INT >= 33) {
+                g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
+                    BluetoothGatt.GATT_SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                run {
+                    cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    g.writeDescriptor(cccd)
+                }
+            }
+            if (!started) {
+                busy = false
+                listener(status, "subscribe $uuid could not start")
+                drain()
+            }
+            return
+        }
         if (item is Read) {
             if (item.uuid == WatchProtocol.SCAN_UUID) pendingScanAttempt = item.attempt
             if (!g.readCharacteristic(c)) {
@@ -821,6 +915,7 @@ class WatchLink(
             return
         }
         val w = item as Write
+        inFlight = w
         val type = if (w.withResponse) BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         val started = if (Build.VERSION.SDK_INT >= 33) {
@@ -834,6 +929,7 @@ class WatchLink(
             }
         }
         if (!started) {
+            inFlight = null
             // The stack still had an operation in flight (the watchdog fired
             // while a callback was missing). Requeue once after a pause instead
             // of dropping the packet, which is how the turn silently vanished.
