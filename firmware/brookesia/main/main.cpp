@@ -786,11 +786,136 @@ void start_home_button()
 /* ---------------------------------------------------------- BLE pairing ---- */
 
 /* Passkey overlay. The passkey is generated on the BLE host task, so it is
- * polled here on the LVGL task rather than drawn from the GAP callback. */
+ * polled here on the LVGL task rather than drawn from the GAP callback.
+ *
+ * It fades in and out instead of cutting, and once the passkey is gone it says
+ * how pairing ended (paired, or not) before it leaves, so the user is not left
+ * wondering whether typing the code worked. */
+constexpr uint32_t PAIR_FADE_IN_MS = 200;
+constexpr uint32_t PAIR_FADE_OUT_MS = 260;
+/* Time after the passkey goes away before the outcome is read: the BLE host
+ * clears the passkey a moment before it refreshes the bond state. */
+constexpr uint32_t PAIR_RESULT_DELAY_MS = 250;
+constexpr uint32_t PAIR_HOLD_MS = 1800;
+constexpr uint32_t PAIR_ACCENT = 0x27C1A8;
+constexpr uint32_t PAIR_OK = 0x30D158;
+constexpr uint32_t PAIR_FAIL = 0xFF453A;
+constexpr uint32_t PAIR_SECONDARY = 0x8E8E93;
+
 lv_obj_t *g_pair_panel = nullptr;
+lv_obj_t *g_pair_content = nullptr;   /* title, code, hint */
 lv_obj_t *g_pair_label = nullptr;
+lv_obj_t *g_pair_result = nullptr;
 uint32_t g_pair_shown_key = 0;
 uint32_t g_pair_closed_tick = 0;
+bool g_pair_result_shown = false;
+bool g_pair_fading_out = false;
+
+void pair_panel_opa_cb(void *obj, int32_t value)
+{
+    /* Background and text opacity rather than the panel's own opacity: text
+     * opacity is inherited by every label on it, and neither forces the
+     * full-screen layer that a whole-object opacity would. */
+    auto *panel = static_cast<lv_obj_t *>(obj);
+    lv_obj_set_style_bg_opa(panel, static_cast<lv_opa_t>(value), 0);
+    lv_obj_set_style_text_opa(panel, static_cast<lv_opa_t>(value), 0);
+}
+
+void pair_fade(int32_t to, uint32_t duration, lv_anim_completed_cb_t done)
+{
+    lv_anim_delete(g_pair_panel, pair_panel_opa_cb);
+    const int32_t from = lv_obj_get_style_bg_opa(g_pair_panel, LV_PART_MAIN);
+    if (!brookesia::screen_wake::is_screen_on() || from == to) {
+        pair_panel_opa_cb(g_pair_panel, to);
+        if (done != nullptr) {
+            done(nullptr);
+        }
+        return;
+    }
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, g_pair_panel);
+    lv_anim_set_exec_cb(&a, pair_panel_opa_cb);
+    lv_anim_set_values(&a, from, to);
+    lv_anim_set_duration(&a, duration);
+    lv_anim_set_path_cb(&a, to > from ? lv_anim_path_ease_out : lv_anim_path_ease_in);
+    if (done != nullptr) {
+        lv_anim_set_completed_cb(&a, done);
+    }
+    lv_anim_start(&a);
+}
+
+void pair_panel_hidden(lv_anim_t *)
+{
+    if (g_pair_panel == nullptr || !g_pair_fading_out) {
+        return;
+    }
+    g_pair_fading_out = false;
+    lv_obj_add_flag(g_pair_panel, LV_OBJ_FLAG_HIDDEN);
+    pair_panel_opa_cb(g_pair_panel, LV_OPA_COVER);
+    g_pair_closed_tick = 0;
+    g_pair_shown_key = 0;
+    g_pair_result_shown = false;
+}
+
+void pair_show_result()
+{
+    g_pair_result_shown = true;
+    const bool paired = ble_time_svc_is_connected() && ble_time_svc_has_bond();
+    lv_obj_add_flag(g_pair_content, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text_static(g_pair_result, paired ? LV_SYMBOL_OK "  Paired" : LV_SYMBOL_CLOSE "  Not paired");
+    lv_obj_set_style_text_color(g_pair_result, lv_color_hex(paired ? PAIR_OK : PAIR_FAIL), 0);
+    lv_obj_remove_flag(g_pair_result, LV_OBJ_FLAG_HIDDEN);
+}
+
+void build_pair_panel()
+{
+    // On lv_layer_top() so it covers whatever app is open.
+    g_pair_panel = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(g_pair_panel);
+    lv_obj_set_size(g_pair_panel, 466, 466);
+    lv_obj_center(g_pair_panel);
+    lv_obj_set_style_bg_color(g_pair_panel, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(g_pair_panel, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(g_pair_panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(g_pair_panel, LV_OBJ_FLAG_HIDDEN);
+
+    g_pair_content = lv_obj_create(g_pair_panel);
+    lv_obj_remove_style_all(g_pair_content);
+    lv_obj_set_size(g_pair_content, 360, LV_SIZE_CONTENT);
+    lv_obj_center(g_pair_content);
+    lv_obj_set_flex_flow(g_pair_content, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(g_pair_content, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(g_pair_content, 10, 0);
+    lv_obj_remove_flag(g_pair_content, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *icon = lv_label_create(g_pair_content);
+    lv_label_set_text_static(icon, LV_SYMBOL_BLUETOOTH);
+    lv_obj_set_style_text_font(icon, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(icon, lv_color_hex(PAIR_ACCENT), 0);
+
+    lv_obj_t *title = lv_label_create(g_pair_content);
+    lv_label_set_text_static(title, "Pair with phone");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(title, lv_color_white(), 0);
+
+    g_pair_label = lv_label_create(g_pair_content);
+    lv_label_set_text_static(g_pair_label, "");
+    lv_obj_set_style_text_font(g_pair_label, &lv_font_montserrat_44, 0);
+    lv_obj_set_style_text_color(g_pair_label, lv_color_hex(PAIR_ACCENT), 0);
+    lv_obj_set_style_text_letter_space(g_pair_label, 2, 0);
+
+    lv_obj_t *hint = lv_label_create(g_pair_content);
+    lv_label_set_text_static(hint, "Enter this code on your phone");
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_18, 0);
+    lv_obj_set_style_text_color(hint, lv_color_hex(PAIR_SECONDARY), 0);
+
+    g_pair_result = lv_label_create(g_pair_panel);
+    lv_label_set_text_static(g_pair_result, "");
+    lv_obj_set_style_text_font(g_pair_result, &lv_font_montserrat_32, 0);
+    lv_obj_center(g_pair_result);
+    lv_obj_add_flag(g_pair_result, LV_OBJ_FLAG_HIDDEN);
+}
 
 void poll_pairing_passkey(lv_timer_t *)
 {
@@ -799,14 +924,19 @@ void poll_pairing_passkey(lv_timer_t *)
 
     if (!have) {
         // Closed on ENC_CHANGE or disconnect. Keep the panel up briefly so the
-        // number does not vanish mid-read.
-        if (g_pair_panel != nullptr && !lv_obj_has_flag(g_pair_panel, LV_OBJ_FLAG_HIDDEN)) {
+        // outcome can be read, then fade it away.
+        if (g_pair_panel != nullptr && !lv_obj_has_flag(g_pair_panel, LV_OBJ_FLAG_HIDDEN) &&
+                !g_pair_fading_out) {
             if (g_pair_closed_tick == 0) {
                 g_pair_closed_tick = lv_tick_get();
-            } else if (lv_tick_elaps(g_pair_closed_tick) >= 1500) {
-                lv_obj_add_flag(g_pair_panel, LV_OBJ_FLAG_HIDDEN);
-                g_pair_closed_tick = 0;
-                g_pair_shown_key = 0;
+            } else {
+                const uint32_t elapsed = lv_tick_elaps(g_pair_closed_tick);
+                if (!g_pair_result_shown && elapsed >= PAIR_RESULT_DELAY_MS) {
+                    pair_show_result();
+                } else if (elapsed >= PAIR_HOLD_MS) {
+                    g_pair_fading_out = true;
+                    pair_fade(LV_OPA_TRANSP, PAIR_FADE_OUT_MS, pair_panel_hidden);
+                }
             }
         }
         return;
@@ -814,25 +944,7 @@ void poll_pairing_passkey(lv_timer_t *)
     g_pair_closed_tick = 0;
 
     if (g_pair_panel == nullptr) {
-        // On lv_layer_top() so it covers whatever app is open.
-        g_pair_panel = lv_obj_create(lv_layer_top());
-        lv_obj_remove_style_all(g_pair_panel);
-        lv_obj_set_size(g_pair_panel, 466, 466);
-        lv_obj_center(g_pair_panel);
-        lv_obj_set_style_bg_color(g_pair_panel, lv_color_black(), 0);
-        lv_obj_set_style_bg_opa(g_pair_panel, LV_OPA_COVER, 0);
-        lv_obj_remove_flag(g_pair_panel, LV_OBJ_FLAG_SCROLLABLE);
-
-        lv_obj_t *title = lv_label_create(g_pair_panel);
-        lv_label_set_text_static(title, "Pair with phone");
-        lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
-        lv_obj_set_style_text_color(title, lv_color_hex(0xA7A7AD), 0);
-        lv_obj_align(title, LV_ALIGN_CENTER, 0, -70);
-
-        g_pair_label = lv_label_create(g_pair_panel);
-        lv_obj_set_style_text_font(g_pair_label, &lv_font_montserrat_32, 0);
-        lv_obj_set_style_text_color(g_pair_label, lv_color_hex(0x27C1A8), 0);
-        lv_obj_align(g_pair_label, LV_ALIGN_CENTER, 0, 0);
+        build_pair_panel();
     }
 
     if (key != g_pair_shown_key) {
@@ -840,7 +952,24 @@ void poll_pairing_passkey(lv_timer_t *)
         lv_label_set_text_fmt(g_pair_label, "%03u %03u", (unsigned)(key / 1000u),
                               (unsigned)(key % 1000u));
     }
-    lv_obj_remove_flag(g_pair_panel, LV_OBJ_FLAG_HIDDEN);
+    if (g_pair_result_shown) {
+        g_pair_result_shown = false;
+        lv_obj_add_flag(g_pair_result, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(g_pair_content, LV_OBJ_FLAG_HIDDEN);
+    }
+    const bool was_hidden = lv_obj_has_flag(g_pair_panel, LV_OBJ_FLAG_HIDDEN);
+    if (was_hidden || g_pair_fading_out) {
+        g_pair_fading_out = false;
+        if (was_hidden) {
+            pair_panel_opa_cb(g_pair_panel, LV_OPA_TRANSP);
+        }
+        lv_obj_remove_flag(g_pair_panel, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(g_pair_panel);
+        // Light the panel so the number is visible if it was dark.
+        brookesia::screen_wake::request_wake("ble-pair");
+        pair_fade(LV_OPA_COVER, PAIR_FADE_IN_MS, nullptr);
+        return;
+    }
     lv_obj_move_foreground(g_pair_panel);
     // Light the panel so the number is visible if it was dark.
     brookesia::screen_wake::request_wake("ble-pair");
