@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <ctime>
 
 #include "lvgl.h"
@@ -77,21 +79,106 @@ constexpr int PANEL_WIDTH = 300;
 /* Touch targets: watchOS asks for 44 pt and Wear OS for 48 dp, about 7 mm. This
  * panel is 466 px across 44.5 mm (~10.5 px/mm), so 72 px is the floor. */
 constexpr int TOUCH_MIN = 72;
-/* Unread badge at 12 o'clock on the full face. */
-constexpr int BADGE_W = 84;
+/* Unread badge at 12 o'clock on the full face: bell plus count. */
+constexpr int BADGE_W = 92;
 constexpr int BADGE_H = 48;
 constexpr int BADGE_Y = 46;
 /* The list closes itself after this long without a touch; a short look (a new
  * card arriving on the face) gives way sooner. */
 constexpr uint32_t NOTIF_LIST_IDLE_MS = 10000;
 constexpr uint32_t NOTIF_SHORT_LOOK_MS = 6000;
+
+/* Motion. Short and eased: the clock leaves quickly, the new view settles a bit
+ * slower. Both halves together stay near 300 ms, inside the range watch UIs use
+ * for a view change so it reads as responsive rather than decorative. */
+constexpr uint32_t FADE_OUT_MS = 110;
+constexpr uint32_t FADE_IN_MS = 200;
+/* Vertical travel of the views during the change. Positive is down. The motion
+ * runs upward when the list opens (clock rises away, list rises in) and
+ * downward when it closes. */
+constexpr int BIG_CLOCK_SHIFT = -24;
+constexpr int SMALL_CLOCK_SHIFT = 12;
+constexpr int LIST_SHIFT = 28;
+/* The badge pops (grows past full size and settles) when it appears or its
+ * count changes, so a new arrival is noticed on a glance. */
+constexpr uint32_t BADGE_POP_MS = 320;
+
+void anim_opa_cb(void *obj, int32_t value)
+{
+    lv_obj_set_style_opa(static_cast<lv_obj_t *>(obj), static_cast<lv_opa_t>(value), 0);
+}
+
+void anim_translate_y_cb(void *obj, int32_t value)
+{
+    lv_obj_set_style_translate_y(static_cast<lv_obj_t *>(obj), value, 0);
+}
+
+/* 256 is full size. Used only on the small badge, where the transform layer
+ * it needs is cheap. */
+void anim_scale_cb(void *obj, int32_t value)
+{
+    lv_obj_set_style_transform_scale(static_cast<lv_obj_t *>(obj), value, 0);
+}
+
+/* Starts (or restarts from where it is) one property animation on one object.
+ * The object is the animation's var, so deleting the object deletes the
+ * animation with it and a callback can never reach a freed widget. */
+void animate(lv_obj_t *obj, lv_anim_exec_xcb_t exec, int32_t from, int32_t to,
+             uint32_t duration, lv_anim_path_cb_t path,
+             lv_anim_completed_cb_t done = nullptr)
+{
+    if (obj == nullptr) {
+        return;
+    }
+    lv_anim_delete(obj, exec);
+    exec(obj, from);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, obj);
+    lv_anim_set_exec_cb(&a, exec);
+    lv_anim_set_values(&a, from, to);
+    lv_anim_set_duration(&a, duration);
+    lv_anim_set_path_cb(&a, path);
+    /* lv_anim has no getter for var, so completion callbacks read the object
+     * from user_data. */
+    lv_anim_set_user_data(&a, obj);
+    if (done != nullptr) {
+        lv_anim_set_completed_cb(&a, done);
+    }
+    lv_anim_start(&a);
+}
+
+/* Setting a label's text or colour invalidates it even when nothing changed.
+ * The face ticks every second, so the 120 px clock was being redrawn once a
+ * second for a minute's worth of identical frames, and that redraw landed in
+ * the middle of any animation running at the time. */
+void set_label_text(lv_obj_t *label, const char *text)
+{
+    if (label == nullptr || text == nullptr) {
+        return;
+    }
+    const char *now = lv_label_get_text(label);
+    if (now != nullptr && strcmp(now, text) == 0) {
+        return;
+    }
+    lv_label_set_text(label, text);
+}
+
+void set_text_color(lv_obj_t *obj, uint32_t hex)
+{
+    const lv_color_t color = lv_color_hex(hex);
+    if (lv_color_eq(lv_obj_get_style_text_color(obj, LV_PART_MAIN), color)) {
+        return;
+    }
+    lv_obj_set_style_text_color(obj, color, LV_PART_MAIN);
+}
 }
 
 static void update_time(lv_obj_t *time_label, lv_obj_t *date_label)
 {
     if (!brookesia::time_service::is_time_valid()) {
-        lv_label_set_text_static(time_label, "--:--");
-        lv_label_set_text_static(date_label, "No time");
+        set_label_text(time_label, "--:--");
+        set_label_text(date_label, "No time");
         return;
     }
 
@@ -99,13 +186,15 @@ static void update_time(lv_obj_t *time_label, lv_obj_t *date_label)
     struct tm local = {};
     localtime_r(&now, &local);
 
-    lv_label_set_text_fmt(time_label, "%02d:%02d", local.tm_hour, local.tm_min);
+    char hhmm[8] = {};
+    snprintf(hhmm, sizeof(hhmm), "%02d:%02d", local.tm_hour, local.tm_min);
+    set_label_text(time_label, hhmm);
 
     /* "%a %d/%m" -> "Wed 02/12". Numbers avoid any locale dependency: the font
      * covers only 0x20-0x7E, so a localized month name would render as tofu. */
     char date[24] = {};
     strftime(date, sizeof(date), "%a %d/%m", &local);
-    lv_label_set_text(date_label, date);
+    set_label_text(date_label, date);
 }
 
 static const char *runtime_text(const brookesia::system_status::Snapshot &snap)
@@ -165,25 +254,24 @@ static void update_status(lv_obj_t *label, lv_obj_t *runtime, lv_obj_t *wifi,
          * gauge is merely unreadable. The edge ring is drawn over every screen
          * by system_status, so the face no longer owns a battery arc. */
         const bool absent = snap.battery_valid && !snap.battery_present;
-        lv_label_set_text_static(label, absent ? "No battery" : "");
+        set_label_text(label, absent ? "No battery" : "");
         /* This branch runs after compact mode hid the row, so it has to unhide
          * it again: the text was being set on an invisible label. */
         lv_obj_remove_flag(label, LV_OBJ_FLAG_HIDDEN);
         if (runtime != nullptr) {
-            lv_label_set_text_static(runtime, "");
+            set_label_text(runtime, "");
         }
     } else {
         const int pct = snap.battery_percent;
-        lv_label_set_text_fmt(label, "%d%%", pct);
-        lv_obj_set_style_text_color(label, lv_color_hex(snap.charging ? CHARGING : SECONDARY), 0);
+        char percent[8] = {};
+        snprintf(percent, sizeof(percent), "%d%%", pct);
+        set_label_text(label, percent);
+        set_text_color(label, snap.charging ? CHARGING : SECONDARY);
         lv_obj_remove_flag(label, LV_OBJ_FLAG_HIDDEN);
         if (runtime != nullptr) {
             const char *text = runtime_text(snap);
-            lv_label_set_text_static(runtime, text);
-            lv_obj_set_style_text_color(
-                runtime,
-                lv_color_hex(pct <= 15 && !snap.charging ? LOW : SECONDARY),
-                LV_PART_MAIN);
+            set_label_text(runtime, text);
+            set_text_color(runtime, pct <= 15 && !snap.charging ? LOW : SECONDARY);
             if (text[0] == '\0') {
                 lv_obj_add_flag(runtime, LV_OBJ_FLAG_HIDDEN);
             } else {
@@ -564,6 +652,9 @@ void SquarelineDemo::refresh(void)
     update_time(_time_label, _date_label);
     update_status(_battery_label, _runtime_label, _wifi_dot, _compact);
     refresh_overlays();
+    if (_list_shown) {
+        refresh_card_ages();
+    }
 }
 
 void SquarelineDemo::touch_list(void)
@@ -583,7 +674,9 @@ void SquarelineDemo::open_notification_list(bool short_look)
     if (_qs_panel != nullptr) {
         hide_panel(_qs_panel);
     }
-    if (_notif_list != nullptr) {
+    /* Only jump to the top when the list is coming in: scrolling a list that is
+     * already on screen would yank it out from under the finger. */
+    if (_notif_list != nullptr && !_list_shown) {
         lv_obj_scroll_to_y(_notif_list, 0, LV_ANIM_OFF);
     }
     relayout_notifications();
@@ -622,14 +715,30 @@ void SquarelineDemo::on_time_clicked(lv_event_t *event)
 
 void SquarelineDemo::sync_badge(void)
 {
-    if (_notif_badge == nullptr) {
+    if (_notif_badge == nullptr || _notif_badge_label == nullptr) {
         return;
     }
-    if (_notif_model_n > 0 && !_list_open) {
-        lv_label_set_text_fmt(_notif_badge_label, "%u", static_cast<unsigned>(_notif_model_n));
-        lv_obj_remove_flag(_notif_badge, LV_OBJ_FLAG_HIDDEN);
-    } else {
+    if (_notif_model_n == 0 || _list_open) {
         lv_obj_add_flag(_notif_badge, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    char count[8] = {};
+    snprintf(count, sizeof(count), "%u", static_cast<unsigned>(_notif_model_n));
+    const char *shown = lv_label_get_text(_notif_badge_label);
+    const bool changed = shown == nullptr || strcmp(shown, count) != 0;
+    const bool appearing = lv_obj_has_flag(_notif_badge, LV_OBJ_FLAG_HIDDEN);
+    set_label_text(_notif_badge_label, count);
+    lv_obj_remove_flag(_notif_badge, LV_OBJ_FLAG_HIDDEN);
+    /* A badge that appears, or a count that moves, while the clock is simply
+     * sitting there gets a small pop so the change is seen. During a view change
+     * the badge fades with the rest of the clock instead. */
+    if ((appearing || changed) && _phase == ListPhase::NONE && can_animate()) {
+        animate(_notif_badge, anim_scale_cb, appearing ? 150 : 210, LV_SCALE_NONE,
+                BADGE_POP_MS, lv_anim_path_overshoot);
+        if (appearing) {
+            animate(_notif_badge, anim_opa_cb, LV_OPA_TRANSP, LV_OPA_COVER,
+                    BADGE_POP_MS / 2, lv_anim_path_ease_out);
+        }
     }
 }
 
@@ -647,6 +756,12 @@ void SquarelineDemo::apply_compact(void)
     if (_time_label == nullptr) {
         return;
     }
+
+    /* The label invalidates its old and new areas itself when the font changes.
+     * This used to invalidate the whole screen as well, which cost a full
+     * 466 x 466 redraw in the middle of every list open and close. The explicit
+     * call only covers the old glyph box in case the resize is deferred. */
+    lv_obj_invalidate(_time_label);
 
     /* Compact keeps the time readable at the top so the face is still recognisable
      * as a clock, and hands the rest of the circle to the notification list.
@@ -677,7 +792,182 @@ void SquarelineDemo::apply_compact(void)
          * snapshot says should be visible and keeps the "No battery" case right. */
         refresh();
     }
-    lv_obj_invalidate(lv_screen_active());
+}
+
+// ---- list transition ----
+//
+// Opening and closing the list used to swap the 120 px clock for the list in a
+// single frame. Now the outgoing view fades and drifts away, the layout swaps
+// while nothing is visible, and the incoming view fades and settles in. Every
+// property animated is opacity or translation: neither forces LVGL to render
+// the object into an intermediate layer, so each frame only redraws the areas
+// that actually change.
+
+size_t SquarelineDemo::layout_objects(bool compact, lv_obj_t **out) const
+{
+    size_t n = 0;
+    out[n++] = _time_label;
+    if (compact) {
+        out[n++] = _notif_list;
+        out[n++] = _notif_count;
+    } else {
+        out[n++] = _date_label;
+        out[n++] = _battery_label;
+        out[n++] = _runtime_label;
+        out[n++] = _wifi_dot;
+        out[n++] = _notif_badge;
+    }
+    return n;
+}
+
+bool SquarelineDemo::can_animate(void) const
+{
+    /* Nobody sees an animation on a dark panel or on a face that is not the
+     * active screen, and rendering one there only burns battery. */
+    return _time_label != nullptr && _notif_list != nullptr &&
+           brookesia::screen_wake::is_screen_on() &&
+           lv_obj_get_screen(_time_label) == lv_screen_active();
+}
+
+void SquarelineDemo::stop_transition(bool reset_styles)
+{
+    lv_obj_t *objects[] = {
+        _time_label, _date_label, _battery_label, _runtime_label,
+        _wifi_dot, _notif_badge, _notif_list, _notif_count,
+    };
+    for (lv_obj_t *obj : objects) {
+        if (obj == nullptr) {
+            continue;
+        }
+        lv_anim_delete(obj, anim_opa_cb);
+        lv_anim_delete(obj, anim_translate_y_cb);
+        if (reset_styles) {
+            lv_obj_set_style_opa(obj, LV_OPA_COVER, 0);
+            lv_obj_set_style_translate_y(obj, 0, 0);
+        }
+    }
+    _phase = ListPhase::NONE;
+}
+
+void SquarelineDemo::apply_list_state(bool show)
+{
+    if (_notif_list != nullptr) {
+        if (show) {
+            lv_obj_remove_flag(_notif_list, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(_notif_list);
+        } else {
+            lv_obj_add_flag(_notif_list, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    /* Compact (small clock header) only while the list is actually open: a
+     * waiting notification must not take the time away from a glance. */
+    set_compact(show);
+    sync_badge();
+    /* The count chip only earns its space when there is more than one card. */
+    if (_notif_count != nullptr) {
+        if (show && _notif_count_n > 1) {
+            lv_obj_remove_flag(_notif_count, LV_OBJ_FLAG_HIDDEN);
+            update_notif_count();
+        } else {
+            lv_obj_add_flag(_notif_count, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
+void SquarelineDemo::transition_list(bool show)
+{
+    const bool animated = can_animate();
+    stop_transition(!animated);
+    if (!animated) {
+        apply_list_state(show);
+        return;
+    }
+    if (_compact == show) {
+        /* A change was cut short (open, then close before the swap, or the other
+         * way round): the layout is already the wanted one, so just bring it
+         * back from wherever its fade had got to. */
+        apply_list_state(show);
+        _phase = ListPhase::IN;
+        fade_layout(show, true);
+        return;
+    }
+    _phase = ListPhase::OUT;
+    fade_layout(_compact, false);
+}
+
+void SquarelineDemo::fade_layout(bool compact, bool in)
+{
+    lv_obj_t *objects[8] = {};
+    const size_t n = layout_objects(compact, objects);
+    const uint32_t duration = in ? FADE_IN_MS : FADE_OUT_MS;
+    lv_anim_path_cb_t path = in ? lv_anim_path_ease_out : lv_anim_path_ease_in;
+    const lv_opa_t target = in ? LV_OPA_COVER : LV_OPA_TRANSP;
+
+    /* objects[0] is the time label, handled last because it carries the
+     * callback that moves the change to its next phase. */
+    for (size_t i = 1; i < n; ++i) {
+        if (objects[i] != nullptr) {
+            animate(objects[i], anim_opa_cb, lv_obj_get_style_opa(objects[i], LV_PART_MAIN), target,
+                    duration, path);
+        }
+    }
+    if (compact && _notif_list != nullptr) {
+        animate(_notif_list, anim_translate_y_cb, lv_obj_get_style_translate_y(_notif_list, LV_PART_MAIN),
+                in ? 0 : LIST_SHIFT / 2, duration, path);
+    }
+    /* Opening, everything travels up; closing, everything travels down. */
+    const int clock_away = compact ? SMALL_CLOCK_SHIFT : BIG_CLOCK_SHIFT;
+    animate(_time_label, anim_translate_y_cb, lv_obj_get_style_translate_y(_time_label, LV_PART_MAIN),
+            in ? 0 : clock_away, duration, path);
+    animate(_time_label, anim_opa_cb, lv_obj_get_style_opa(_time_label, LV_PART_MAIN), target,
+            duration, path, in ? on_fade_in_done : on_fade_out_done);
+}
+
+void SquarelineDemo::on_fade_out_done(lv_anim_t *)
+{
+    auto *self = SquarelineDemo::requestInstance();
+    if (self == nullptr || self->_phase != ListPhase::OUT) {
+        return;
+    }
+    self->_phase = ListPhase::IN;
+    /* Swap while nothing is visible: the font change and the hidden rows cost
+     * nothing on screen. */
+    self->apply_list_state(self->_list_shown);
+
+    lv_obj_t *objects[8] = {};
+    const size_t n = self->layout_objects(self->_compact, objects);
+    for (size_t i = 0; i < n; ++i) {
+        if (objects[i] != nullptr) {
+            lv_obj_set_style_opa(objects[i], LV_OPA_TRANSP, 0);
+        }
+    }
+    /* The incoming view starts where the outgoing one was heading, so the
+     * motion reads as one continuous movement. */
+    if (self->_compact) {
+        lv_obj_set_style_translate_y(self->_time_label, SMALL_CLOCK_SHIFT, 0);
+        if (self->_notif_list != nullptr) {
+            lv_obj_set_style_translate_y(self->_notif_list, LIST_SHIFT, 0);
+        }
+    } else {
+        lv_obj_set_style_translate_y(self->_time_label, BIG_CLOCK_SHIFT, 0);
+    }
+    self->fade_layout(self->_compact, true);
+}
+
+void SquarelineDemo::on_fade_in_done(lv_anim_t *)
+{
+    auto *self = SquarelineDemo::requestInstance();
+    if (self == nullptr || self->_phase != ListPhase::IN) {
+        return;
+    }
+    self->_phase = ListPhase::NONE;
+    /* Back on the clock with cards still waiting: the badge settles in with a
+     * small pop, so the eye follows the list into it. */
+    if (!self->_compact && self->_notif_badge != nullptr &&
+            !lv_obj_has_flag(self->_notif_badge, LV_OBJ_FLAG_HIDDEN) && self->can_animate()) {
+        animate(self->_notif_badge, anim_scale_cb, 200, LV_SCALE_NONE, BADGE_POP_MS,
+                lv_anim_path_overshoot);
+    }
 }
 
 // ---- notification list ----
@@ -690,38 +980,116 @@ void SquarelineDemo::apply_compact(void)
 namespace {
 /* Round-panel bounds. Bezel radius 233, battery ring inner edge 229:
  *   list 276 wide, at most 340 tall at y 62 -> worst corner 219.7, 9.3 px
- *   inside the ring. The chips sits below the list, at ~y416-432.
- * Compact clock occupies y 22-53, then the list, then the count chip. */
+ *   inside the ring. The count pill sits below the list, at ~y406-436.
+ * Compact clock occupies y 22-53, then the list, then the count pill. */
 constexpr int NOTIF_LIST_W = 276;
 constexpr int NOTIF_LIST_Y = 62;
 /* Cap, not a fixed size: the list wraps its cards and only scrolls once they no
  * longer fit. */
 constexpr int NOTIF_LIST_MAX_H = 340;
-/* Bottom-aligned chip offset. 34 px above the screen edge puts it in the y416-432
- * band where the bezel chord is ~264 px, far wider than "3" plus its outline. */
-constexpr int NOTIF_COUNT_BOTTOM = 34;
+/* Bottom-aligned pill offset. At y 406-436 the ring's inner chord is still
+ * ~212 px, wider than "8 notifications" plus its padding. */
+constexpr int NOTIF_COUNT_BOTTOM = 30;
 constexpr int NOTIF_CARD_W = NOTIF_LIST_W - 24;
 /* All card text is font_notify_20 (24 px line): 16 px was below the ~20 px
  * floor for wrist-distance reading on this panel (watchOS footnote ~ 2 mm).
  * app row 24 + gap 1 + title 24 + gap 1 + body 48 + pad 16 */
 constexpr int NOTIF_CARD_H = 114;
 constexpr int NOTIF_BODY_LINE_H = 24;
+/* Gap between cards; an entering or leaving card pulls it in with a negative
+ * top margin so the neighbours glide instead of jumping the last 8 px. */
+constexpr int NOTIF_GAP = 8;
 /* Horizontal drag that dismisses. Below the 10 px scroll threshold a drag scrolls;
  * above this one it removes the card. */
 constexpr int NOTIF_SWIPE_PX = 60;
-constexpr uint32_t NOTIF_BG = 0x141416;
-constexpr uint32_t NOTIF_BORDER = 0x2C2C30;
+/* Card surface. A touch lighter than the face's tiles so cards lift off the
+ * black, with a hairline edge that turns accent while a card is open. */
+constexpr uint32_t NOTIF_BG = 0x161618;
+constexpr uint32_t NOTIF_BG_PRESSED = 0x222226;
+constexpr uint32_t NOTIF_BORDER = 0x26262A;
 constexpr uint32_t NOTIF_TITLE_COLOR = 0xF2F2F7;
 constexpr uint32_t NOTIF_BODY_COLOR = 0xA7A7AD;
+constexpr uint32_t NOTIF_PILL_BG = 0x1C1C1E;
+constexpr int NOTIF_RADIUS = 22;
+
+/* Card motion. */
+constexpr uint32_t CARD_ENTER_MS = 260;
+constexpr uint32_t CARD_LEAVE_MS = 200;
+constexpr uint32_t CARD_RESIZE_MS = 220;
+constexpr uint32_t CARD_SPRING_MS = 280;
+constexpr uint32_t CARD_FLY_MS = 170;
+/* A new card's edge glows accent and cools to the normal hairline. */
+constexpr uint32_t CARD_GLOW_MS = 1600;
+/* Fully opaque at rest, fading to this as the card is dragged out. */
+constexpr lv_opa_t DRAG_MIN_OPA = 90;
+constexpr int DRAG_FADE_PX = 180;
 
 /* Drag state. One pointer, so one dragged card at a time. */
 lv_obj_t *g_drag_card = nullptr;
 lv_point_t g_drag_origin = {0, 0};
 lv_obj_t *g_pressed_card = nullptr;
+/* LVGL still sends CLICKED when a quick horizontal drag is released, which
+ * would open or close the card the finger just threw. */
+lv_obj_t *g_swallow_click = nullptr;
 
 void anim_translate_x(void *obj, int32_t value)
 {
     lv_obj_set_style_translate_x(static_cast<lv_obj_t *>(obj), value, 0);
+}
+
+void anim_height_cb(void *obj, int32_t value)
+{
+    lv_obj_set_height(static_cast<lv_obj_t *>(obj), value);
+}
+
+void anim_margin_top_cb(void *obj, int32_t value)
+{
+    lv_obj_set_style_margin_top(static_cast<lv_obj_t *>(obj), value, 0);
+}
+
+void anim_glow_cb(void *obj, int32_t value)
+{
+    lv_obj_set_style_border_color(
+        static_cast<lv_obj_t *>(obj),
+        lv_color_mix(lv_color_hex(ACCENT), lv_color_hex(NOTIF_BORDER), static_cast<uint8_t>(value)),
+        0);
+}
+
+lv_opa_t drag_opa(int dx)
+{
+    const int d = LV_MIN(abs(dx), DRAG_FADE_PX);
+    return static_cast<lv_opa_t>(LV_OPA_COVER - (LV_OPA_COVER - DRAG_MIN_OPA) * d / DRAG_FADE_PX);
+}
+
+/* "now", "4m", "2h", "3d": how long ago the card arrived. Measured on the tick,
+ * so it works before the phone has set the clock. */
+void format_age(char *out, size_t size, uint32_t posted_ms)
+{
+    const uint32_t s = lv_tick_elaps(posted_ms) / 1000;
+    if (s < 60) {
+        snprintf(out, size, "now");
+    } else if (s < 3600) {
+        snprintf(out, size, "%um", static_cast<unsigned>(s / 60));
+    } else if (s < 86400) {
+        snprintf(out, size, "%uh", static_cast<unsigned>(s / 3600));
+    } else {
+        snprintf(out, size, "%ud", static_cast<unsigned>(s / 86400));
+    }
+}
+
+/* Background and edge ease between rest, pressed and open instead of snapping. */
+const lv_style_transition_dsc_t *card_transition()
+{
+    static const lv_style_prop_t props[] = {
+        LV_STYLE_BG_COLOR, LV_STYLE_BORDER_COLOR, LV_STYLE_BORDER_OPA, LV_STYLE_PROP_INV,
+    };
+    static lv_style_transition_dsc_t dsc;
+    static bool ready = false;
+    if (!ready) {
+        lv_style_transition_dsc_init(&dsc, props, lv_anim_path_ease_out, 140, 0, nullptr);
+        ready = true;
+    }
+    return &dsc;
 }
 
 /* Collapsed body height. DOTS ellipsises at the object's own height, so two lines
@@ -758,6 +1126,24 @@ int32_t expanded_body_height(lv_obj_t *body)
     return size.y;
 }
 
+/* The collapsed look: two ellipsised lines, content centred in the fixed card. */
+void collapse_body(lv_obj_t *card)
+{
+    auto *body = static_cast<lv_obj_t *>(lv_obj_get_user_data(card));
+    if (body != nullptr) {
+        lv_label_set_long_mode(body, LV_LABEL_LONG_DOT);
+        lv_obj_set_height(body, collapsed_body_height(body));
+    }
+    lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+}
+
+/* The card's age label: last child of the app row (see build_notification_card). */
+lv_obj_t *card_age_label(lv_obj_t *card)
+{
+    lv_obj_t *row = lv_obj_get_child(card, 0);
+    return row != nullptr ? lv_obj_get_child(row, -1) : nullptr;
+}
+
 /** Frees the PSRAM blocks behind a card's icon when that card goes. */
 void on_icon_deleted(lv_event_t *event)
 {
@@ -784,13 +1170,16 @@ void SquarelineDemo::on_card_pressed(lv_event_t *event)
     if (indev == nullptr) {
         return;
     }
-    /* A finished dismissal animation must not leave a translate behind. */
+    /* A spring-back still running must not leave a translate behind. A card
+     * that is already flying off or leaving is not clickable any more, so it
+     * never gets here and its exit cannot be cancelled half way. */
     lv_anim_delete(card, anim_translate_x);
     if (auto *self = SquarelineDemo::requestInstance(); self != nullptr) {
         self->touch_list();
     }
     g_pressed_card = card;
     g_drag_card = nullptr;
+    g_swallow_click = nullptr;
     lv_indev_get_point(indev, &g_drag_origin);
 }
 
@@ -818,10 +1207,16 @@ void SquarelineDemo::on_card_pressing(lv_event_t *event)
             return;
         }
         g_drag_card = card;
+        /* The press tint would ride along with the drag; the fade below is the
+         * feedback now. */
+        lv_obj_remove_state(card, LV_STATE_PRESSED);
     }
     /* translate_x is a transform, so the flex layout and the neighbouring cards
-     * are untouched while the finger moves. */
+     * are untouched while the finger moves. Fading with distance shows the card
+     * is on its way out before the finger lifts. */
+    lv_anim_delete(card, anim_opa_cb);
     lv_obj_set_style_translate_x(card, dx, 0);
+    lv_obj_set_style_opa(card, drag_opa(dx), 0);
 }
 
 void SquarelineDemo::on_card_released(lv_event_t *event)
@@ -834,6 +1229,7 @@ void SquarelineDemo::on_card_released(lv_event_t *event)
         /* A tap: on_card_clicked toggles the expansion. */
         return;
     }
+    g_swallow_click = card;
 
     lv_indev_t *indev = lv_indev_active();
     lv_point_t now = g_drag_origin;
@@ -842,31 +1238,24 @@ void SquarelineDemo::on_card_released(lv_event_t *event)
     }
     const int dx = now.x - g_drag_origin.x;
     if (abs(dx) < NOTIF_SWIPE_PX) {
-        /* Not far enough: spring back. */
-        lv_anim_t a;
-        lv_anim_init(&a);
-        lv_anim_set_var(&a, card);
-        lv_anim_set_exec_cb(&a, anim_translate_x);
-        lv_anim_set_values(&a, dx, 0);
-        lv_anim_set_duration(&a, 180);
-        lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-        lv_anim_start(&a);
+        /* Not far enough: spring back, with a little overshoot so it settles
+         * like something with weight instead of stopping dead. */
+        animate(card, anim_translate_x, dx, 0, CARD_SPRING_MS, lv_anim_path_overshoot);
+        animate(card, anim_opa_cb, lv_obj_get_style_opa(card, LV_PART_MAIN), LV_OPA_COVER,
+                CARD_SPRING_MS / 2, lv_anim_path_ease_out);
         return;
     }
-    /* Far enough: fly off the edge, then dismiss. Marking the card here and
-     * deleting it from the completion callback keeps the event dispatch valid. */
+    /* Far enough: keep going the way it was thrown, fading out, then dismiss.
+     * The card stops taking input now so a second touch cannot cancel the
+     * exit half way. Deleting it from the completion callback keeps the event
+     * dispatch valid. */
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_CLICKABLE);
     const int target = dx > 0 ? (NOTIF_LIST_W + NOTIF_CARD_W)
                       : -(NOTIF_LIST_W + NOTIF_CARD_W);
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, card);
-    lv_anim_set_exec_cb(&a, anim_translate_x);
-    lv_anim_set_values(&a, dx, target);
-    lv_anim_set_duration(&a, 140);
-    lv_anim_set_path_cb(&a, lv_anim_path_ease_in);
-    /* The card travels as user_data: lv_anim has no getter for var. */
-    lv_anim_set_user_data(&a, card);
-    lv_anim_set_completed_cb(&a, [](lv_anim_t *anim) {
+    animate(card, anim_opa_cb, lv_obj_get_style_opa(card, LV_PART_MAIN), LV_OPA_TRANSP,
+            CARD_FLY_MS, lv_anim_path_ease_out);
+    animate(card, anim_translate_x, dx, target, CARD_FLY_MS, lv_anim_path_ease_out,
+    [](lv_anim_t *anim) {
         auto *obj = static_cast<lv_obj_t *>(lv_anim_get_user_data(anim));
         // The face owns every card, and it is a singleton.
         auto *self = SquarelineDemo::requestInstance();
@@ -874,7 +1263,74 @@ void SquarelineDemo::on_card_released(lv_event_t *event)
             self->dismiss_card(obj);
         }
     });
-    lv_anim_start(&a);
+}
+
+lv_obj_t *SquarelineDemo::detach_card(size_t at)
+{
+    if (at >= _notif_count_n) {
+        return nullptr;
+    }
+    lv_obj_t *card = _notif_cards[at];
+    for (size_t i = at; i + 1 < _notif_count_n; ++i) {
+        _notif_cards[i] = _notif_cards[i + 1];
+    }
+    _notif_cards[_notif_count_n - 1] = nullptr;
+    --_notif_count_n;
+    /* Clearing the pointer is not enough on its own: the expanded card could
+     * otherwise be addressed after its body was freed. */
+    if (_notif_open == card) {
+        _notif_open = nullptr;
+    }
+    if (g_drag_card == card) {
+        g_drag_card = nullptr;
+    }
+    if (g_swallow_click == card) {
+        g_swallow_click = nullptr;
+    }
+    if (g_pressed_card == card) {
+        g_pressed_card = nullptr;
+    }
+    return card;
+}
+
+void SquarelineDemo::retire_card(lv_obj_t *card, bool fade)
+{
+    if (card == nullptr) {
+        return;
+    }
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_CLICKABLE);
+    /* Off screen there is nothing to watch: remove it at once. */
+    if (!_list_shown || !can_animate()) {
+        lv_obj_delete(card);
+        return;
+    }
+    /* The card is already out of the model and the widget array; it lives on
+     * only to close its gap. Shrinking the height (and swallowing the gap with
+     * a negative margin) lets the cards below slide up into the space. */
+    if (fade) {
+        animate(card, anim_opa_cb, lv_obj_get_style_opa(card, LV_PART_MAIN), LV_OPA_TRANSP,
+                CARD_LEAVE_MS, lv_anim_path_ease_out);
+    }
+    animate(card, anim_margin_top_cb, 0, -NOTIF_GAP, CARD_LEAVE_MS, lv_anim_path_ease_in_out);
+    animate(card, anim_height_cb, lv_obj_get_height(card), 0, CARD_LEAVE_MS,
+    lv_anim_path_ease_in_out, [](lv_anim_t *anim) {
+        auto *obj = static_cast<lv_obj_t *>(lv_anim_get_user_data(anim));
+        if (obj != nullptr) {
+            lv_obj_delete(obj);
+        }
+    });
+}
+
+void SquarelineDemo::enter_card(lv_obj_t *card)
+{
+    /* Grows from nothing at the top of the list, pushing the others down, and
+     * fades in; its edge then cools from accent to the normal hairline so the
+     * newest card is easy to spot for a moment. */
+    lv_obj_set_style_opa(card, LV_OPA_TRANSP, 0);
+    animate(card, anim_margin_top_cb, -NOTIF_GAP, 0, CARD_ENTER_MS, lv_anim_path_ease_out);
+    animate(card, anim_height_cb, 0, NOTIF_CARD_H, CARD_ENTER_MS, lv_anim_path_ease_out);
+    animate(card, anim_opa_cb, LV_OPA_TRANSP, LV_OPA_COVER, CARD_ENTER_MS, lv_anim_path_ease_out);
+    animate(card, anim_glow_cb, LV_OPA_COVER, LV_OPA_TRANSP, CARD_GLOW_MS, lv_anim_path_ease_in);
 }
 
 void SquarelineDemo::dismiss_card(lv_obj_t *card)
@@ -894,73 +1350,118 @@ void SquarelineDemo::dismiss_card(lv_obj_t *card)
      * shade loses it too. Captured before the record is removed. */
     const uint32_t key = _notif_records[at].key;
     remove_record_at(at);
-    /* Clearing the pointer is not enough on its own: the expanded card could
-     * otherwise be addressed after its body was freed. */
-    _notif_open = nullptr;
-    lv_obj_delete(card);
-    for (size_t i = at; i + 1 < _notif_count_n; ++i) {
-        _notif_cards[i] = _notif_cards[i + 1];
-    }
-    _notif_cards[_notif_count_n - 1] = nullptr;
-    --_notif_count_n;
+    detach_card(at);
+    /* Already faded out by the fly-off; only its gap is left to close. */
+    retire_card(card, false);
     relayout_notifications();
     if (_dismiss_handler != nullptr) {
         _dismiss_handler(key);
     }
 }
 
-void SquarelineDemo::on_card_clicked(lv_event_t *event)
+void SquarelineDemo::set_card_expanded(lv_obj_t *card, bool expanded)
 {
-    auto *card = static_cast<lv_obj_t *>(lv_event_get_current_target(event));
     auto *body = static_cast<lv_obj_t *>(lv_obj_get_user_data(card));
     if (body == nullptr) {
         return;
     }
+    const bool animated = _list_shown && can_animate();
+    lv_anim_delete(card, anim_height_cb);
+    const int32_t from = lv_obj_get_height(card);
+
+    if (expanded) {
+        lv_obj_add_state(card, LV_STATE_CHECKED);
+        /* Open: the card wraps the text exactly. The body gets a measured height
+         * rather than LV_SIZE_CONTENT, and the card follows it. Top-aligned while
+         * it grows, so the text is revealed downward like a drawer. */
+        lv_label_set_long_mode(body, LV_LABEL_LONG_WRAP);
+        lv_obj_set_height(body, expanded_body_height(body));
+        lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+        lv_obj_set_height(card, LV_SIZE_CONTENT);
+        lv_obj_update_layout(card);
+        const int32_t target = LV_MAX(lv_obj_get_height(card), NOTIF_CARD_H);
+        if (!animated || target == from) {
+            lv_obj_set_height(card, target);
+            return;
+        }
+        animate(card, anim_height_cb, from, target, CARD_RESIZE_MS, lv_anim_path_ease_in_out,
+        [](lv_anim_t *anim) {
+            /* A card opened near the bottom grows past the list's edge; bring
+             * the whole of it into view. */
+            auto *obj = static_cast<lv_obj_t *>(lv_anim_get_user_data(anim));
+            if (obj != nullptr) {
+                lv_obj_scroll_to_view(obj, LV_ANIM_ON);
+            }
+        });
+        return;
+    }
+
+    lv_obj_remove_state(card, LV_STATE_CHECKED);
+    if (!animated || from == NOTIF_CARD_H) {
+        collapse_body(card);
+        lv_obj_set_height(card, NOTIF_CARD_H);
+        return;
+    }
+    /* Close like a drawer: the wrapped text stays while the card shrinks over
+     * it, and only then goes back to two ellipsised lines. */
+    animate(card, anim_height_cb, from, NOTIF_CARD_H, CARD_RESIZE_MS, lv_anim_path_ease_in_out,
+    [](lv_anim_t *anim) {
+        auto *obj = static_cast<lv_obj_t *>(lv_anim_get_user_data(anim));
+        if (obj != nullptr) {
+            collapse_body(obj);
+        }
+    });
+}
+
+void SquarelineDemo::on_card_clicked(lv_event_t *event)
+{
+    auto *card = static_cast<lv_obj_t *>(lv_event_get_current_target(event));
+    if (g_swallow_click == card) {
+        g_swallow_click = nullptr;
+        return;
+    }
     auto *self = SquarelineDemo::requestInstance();
-    if (self == nullptr) {
+    if (self == nullptr || lv_obj_get_user_data(card) == nullptr ||
+            !lv_obj_has_flag(card, LV_OBJ_FLAG_CLICKABLE)) {
         return;
     }
     if (self->_notif_open != nullptr && self->_notif_open != card) {
-        auto *other = static_cast<lv_obj_t *>(
-                          lv_obj_get_user_data(self->_notif_open));
-        if (other != nullptr) {
-            lv_label_set_long_mode(other, LV_LABEL_LONG_DOT);
-            lv_obj_set_height(other, collapsed_body_height(other));
-            /* The card was grown to fit the wrapped body; shrink it back or it
-             * stays tall around two lines of ellipsised text. */
-            lv_obj_set_height(self->_notif_open, NOTIF_CARD_H);
-        }
+        /* One open card at a time; both move together. */
+        self->set_card_expanded(self->_notif_open, false);
     }
     if (self->_notif_open == card) {
-        lv_label_set_long_mode(body, LV_LABEL_LONG_DOT);
-        lv_obj_set_height(body, collapsed_body_height(body));
-        lv_obj_set_height(card, NOTIF_CARD_H);
+        self->set_card_expanded(card, false);
         self->_notif_open = nullptr;
         return;
     }
-    /* Open: the card wraps the text exactly. The body gets a measured height
-     * rather than LV_SIZE_CONTENT, and the card follows it. */
-    lv_label_set_long_mode(body, LV_LABEL_LONG_WRAP);
-    lv_obj_set_height(body, expanded_body_height(body));
-    lv_obj_set_height(card, LV_SIZE_CONTENT);
+    self->set_card_expanded(card, true);
     self->_notif_open = card;
 }
 
-lv_obj_t *SquarelineDemo::build_notification_card(const char *app, const char *title,
-                                                  const char *text, const uint8_t *icon)
+lv_obj_t *SquarelineDemo::build_notification_card(const NotifRecord &rec)
 {
+    const uint8_t *icon = rec.has_icon ? rec.icon : nullptr;
+
     lv_obj_t *card = lv_obj_create(_notif_list);
     lv_obj_remove_style_all(card);
     lv_obj_set_width(card, NOTIF_CARD_W);
-    /* Fixed height when collapsed, so every card lines up. on_card_clicked swaps
-     * this to LV_SIZE_CONTENT while a card is open, because the card does not
-     * scroll and would otherwise clip the wrapped body. */
+    /* Fixed height when collapsed, so every card lines up. set_card_expanded
+     * grows it to fit the wrapped body while a card is open, because the card
+     * does not scroll and would otherwise clip it. */
     lv_obj_set_height(card, NOTIF_CARD_H);
     lv_obj_set_style_bg_color(card, lv_color_hex(NOTIF_BG), 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(card, 18, 0);
+    lv_obj_set_style_radius(card, NOTIF_RADIUS, 0);
     lv_obj_set_style_border_width(card, 1, 0);
     lv_obj_set_style_border_color(card, lv_color_hex(NOTIF_BORDER), 0);
+    /* Pressed: the surface lifts a shade. Open: the hairline turns accent. Both
+     * ease in and out through card_transition(). */
+    lv_obj_set_style_bg_color(card, lv_color_hex(NOTIF_BG_PRESSED), LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(card, lv_color_hex(ACCENT), LV_STATE_CHECKED);
+    lv_obj_set_style_border_opa(card, LV_OPA_60, LV_STATE_CHECKED);
+    lv_obj_set_style_transition(card, card_transition(), 0);
+    lv_obj_set_style_transition(card, card_transition(), LV_STATE_PRESSED);
+    lv_obj_set_style_transition(card, card_transition(), LV_STATE_CHECKED);
     lv_obj_set_style_pad_left(card, 14, 0);
     lv_obj_set_style_pad_right(card, 14, 0);
     lv_obj_set_style_pad_top(card, 8, 0);
@@ -986,11 +1487,11 @@ lv_obj_t *SquarelineDemo::build_notification_card(const char *app, const char *t
      * gets RELEASED. Without this the drag would stay latched. */
     lv_obj_add_event_cb(card, on_card_released, LV_EVENT_PRESS_LOST, nullptr);
 
-    /* App row: optional icon, then the app name, sharing one row so title and
-     * body keep the full width. */
+    /* App row: optional icon, the app name, and on the right how long ago it
+     * came in. Sharing one row keeps the full width for title and body. */
     lv_obj_t *app_row = lv_obj_create(card);
     lv_obj_remove_style_all(app_row);
-    lv_obj_set_width(app_row, LV_SIZE_CONTENT);
+    lv_obj_set_width(app_row, NOTIF_CARD_W - 28);
     lv_obj_set_height(app_row, NOTIF_ICON_PX);
     lv_obj_set_layout(app_row, LV_LAYOUT_FLEX);
     lv_obj_set_flex_flow(app_row, LV_FLEX_FLOW_ROW);
@@ -1046,14 +1547,21 @@ lv_obj_t *SquarelineDemo::build_notification_card(const char *app, const char *t
     lv_obj_t *app_label = lv_label_create(app_row);
     lv_obj_set_style_text_font(app_label, &font_notify_20, 0);
     lv_obj_set_style_text_color(app_label, lv_color_hex(ACCENT), 0);
-    /* Room for the icon when one is present, so the name is not pushed past the
-     * card edge (24 icon + 6 gap = 30). */
-    lv_obj_set_width(app_label, NOTIF_CARD_W - 28 - (icon != nullptr ? 30 : 0));
+    /* Takes whatever the icon and the age leave, and ellipsises inside it. */
+    lv_obj_set_flex_grow(app_label, 1);
     /* One line: DOTS only ellipsises when the object has a height to overflow,
      * so a content-sized label would silently wrap instead. */
     lv_obj_set_height(app_label, lv_font_get_line_height(&font_notify_20));
     lv_label_set_long_mode(app_label, LV_LABEL_LONG_DOT);
-    lv_label_set_text(app_label, app);
+    lv_label_set_text(app_label, rec.app);
+
+    /* Must stay the row's last child: card_age_label() finds it there. */
+    lv_obj_t *age_label = lv_label_create(app_row);
+    lv_obj_set_style_text_font(age_label, &font_notify_20, 0);
+    lv_obj_set_style_text_color(age_label, lv_color_hex(SECONDARY), 0);
+    char age[12] = {};
+    format_age(age, sizeof(age), rec.posted_ms);
+    lv_label_set_text(age_label, age);
 
     lv_obj_t *title_label = lv_label_create(card);
     lv_obj_set_style_text_font(title_label, &font_notify_20, 0);
@@ -1067,7 +1575,7 @@ lv_obj_t *SquarelineDemo::build_notification_card(const char *app, const char *t
     /* No invented fallback: the app row already names the source, so a summary
      * that carries no title reads as "Google / Feels like 36°", not
      * "Google / Notification / Feels like 36°". */
-    lv_label_set_text(title_label, title);
+    lv_label_set_text(title_label, rec.title);
 
     lv_obj_t *body_label = lv_label_create(card);
     lv_obj_set_style_text_font(body_label, &font_notify_20, 0);
@@ -1077,13 +1585,23 @@ lv_obj_t *SquarelineDemo::build_notification_card(const char *app, const char *t
      * (.lv_label.c: max_h comes from the content area). */
     lv_obj_set_height(body_label, collapsed_body_height(body_label));
     lv_label_set_long_mode(body_label, LV_LABEL_LONG_DOT);
-    lv_label_set_text(body_label, text);
+    lv_label_set_text(body_label, rec.text);
     /* Setting the text may change whether the body is empty; re-apply. */
     lv_obj_set_height(body_label, collapsed_body_height(body_label));
-    /* on_card_clicked needs the body to switch its long mode. */
+    /* set_card_expanded needs the body to switch its long mode. */
     lv_obj_set_user_data(card, body_label);
 
     return card;
+}
+
+void SquarelineDemo::refresh_card_ages(void)
+{
+    char age[12] = {};
+    for (size_t i = 0; i < _notif_count_n && i < _notif_model_n; ++i) {
+        format_age(age, sizeof(age), _notif_records[i].posted_ms);
+        /* Only rewritten when the text moves on, about once a minute. */
+        set_label_text(card_age_label(_notif_cards[i]), age);
+    }
 }
 
 /* ---- notification model ------------------------------------------------ */
@@ -1098,6 +1616,32 @@ void SquarelineDemo::remove_record_at(size_t index)
     }
     _notif_records[_notif_model_n - 1] = NotifRecord{};
     --_notif_model_n;
+}
+
+void SquarelineDemo::replace_card(size_t at)
+{
+    if (_notif_list == nullptr || at >= _notif_count_n || at >= _notif_model_n) {
+        return;
+    }
+    /* Only this card is rebuilt, in its own slot: the others keep their place,
+     * scroll position and open state, and nothing flickers. */
+    lv_obj_t *old = _notif_cards[at];
+    lv_obj_t *card = build_notification_card(_notif_records[at]);
+    lv_obj_move_to_index(card, lv_obj_get_index(old));
+    if (_notif_open == old) {
+        _notif_open = nullptr;
+    }
+    if (g_drag_card == old) {
+        g_drag_card = nullptr;
+    }
+    if (g_swallow_click == old) {
+        g_swallow_click = nullptr;
+    }
+    if (g_pressed_card == old) {
+        g_pressed_card = nullptr;
+    }
+    lv_obj_delete(old);
+    _notif_cards[at] = card;
 }
 
 bool SquarelineDemo::upsert_notification(uint32_t key, const char *app, const char *title,
@@ -1123,10 +1667,16 @@ bool SquarelineDemo::upsert_notification(uint32_t key, const char *app, const ch
         } else {
             memset(rec.icon, 0, sizeof(rec.icon));
         }
+        /* An edit is usually new content (the next message in a thread). */
+        rec.posted_ms = lv_tick_get();
         /* The widgets are only there while the face is up, so rebuild only then.
          * Otherwise the model is the whole story and run() renders it. */
         if (_notif_list != nullptr) {
-            rebuild_cards();
+            if (_notif_count_n == _notif_model_n) {
+                replace_card(i);
+            } else {
+                rebuild_cards();
+            }
         }
         return false;
     }
@@ -1142,6 +1692,7 @@ bool SquarelineDemo::upsert_notification(uint32_t key, const char *app, const ch
     rec = NotifRecord{};
     rec.used = true;
     rec.key = key;
+    rec.posted_ms = lv_tick_get();
     snprintf(rec.app, sizeof(rec.app), "%s", safe_app);
     snprintf(rec.title, sizeof(rec.title), "%s", safe_title);
     snprintf(rec.text, sizeof(rec.text), "%s", safe_text);
@@ -1157,23 +1708,26 @@ bool SquarelineDemo::upsert_notification(uint32_t key, const char *app, const ch
          * record, or the shift below writes past the end of the array on the
          * insert that follows a full list. */
         if (_notif_count_n == NOTIF_MAX) {
-            lv_obj_delete(_notif_cards[NOTIF_MAX - 1]);
-            _notif_cards[NOTIF_MAX - 1] = nullptr;
-            _notif_open = nullptr;
-            --_notif_count_n;
+            lv_obj_delete(detach_card(NOTIF_MAX - 1));
         }
-        lv_obj_t *card = build_notification_card(rec.app, rec.title, rec.text,
-                                                rec.has_icon ? rec.icon : nullptr);
+        lv_obj_t *card = build_notification_card(rec);
         lv_obj_move_to_index(card, 0);
         for (size_t i = _notif_count_n; i > 0; --i) {
             _notif_cards[i] = _notif_cards[i - 1];
         }
         _notif_cards[0] = card;
         ++_notif_count_n;
-        lv_obj_scroll_to_y(_notif_list, 0, LV_ANIM_OFF);
-        relayout_notifications();
+        /* With the list already up the new card slides in at the top. With the
+         * clock up, the short look below brings the whole list in instead. */
+        if (_list_shown && can_animate()) {
+            enter_card(card);
+            lv_obj_scroll_to_y(_notif_list, 0, LV_ANIM_ON);
+        } else {
+            lv_obj_scroll_to_y(_notif_list, 0, LV_ANIM_OFF);
+        }
         /* A new card on the face gets a short look, then the clock comes back
-         * with the badge showing it is still waiting. */
+         * with the badge showing it is still waiting. This also relays the
+         * list out (count pill, badge). */
         open_notification_list(true);
     }
     return true;
@@ -1197,10 +1751,18 @@ void SquarelineDemo::remove_notification(uint32_t key)
         if (_notif_records[i].key != key) {
             continue;
         }
+        const bool aligned = _notif_list != nullptr && _notif_count_n == _notif_model_n;
         remove_record_at(i);
-        if (_notif_list != nullptr) {
-            rebuild_cards();
+        if (_notif_list == nullptr) {
+            return;
         }
+        if (!aligned) {
+            rebuild_cards();
+            return;
+        }
+        /* Cleared on the phone: the card fades and folds away in place. */
+        retire_card(detach_card(i), true);
+        relayout_notifications();
         return;
     }
 }
@@ -1212,14 +1774,19 @@ void SquarelineDemo::clear_notifications(void)
         _notif_records[i] = NotifRecord{};
     }
     _notif_model_n = 0;
+    if (_notif_list != nullptr) {
+        /* Every child of the list is a card, including any still animating out
+         * after leaving the array. */
+        lv_obj_clean(_notif_list);
+    }
     for (size_t i = 0; i < NOTIF_MAX; ++i) {
-        if (_notif_cards[i] != nullptr) {
-            lv_obj_delete(_notif_cards[i]);
-            _notif_cards[i] = nullptr;
-        }
+        _notif_cards[i] = nullptr;
     }
     _notif_count_n = 0;
     _notif_open = nullptr;
+    g_drag_card = nullptr;
+    g_pressed_card = nullptr;
+    g_swallow_click = nullptr;
     relayout_notifications();
 }
 
@@ -1228,13 +1795,14 @@ void SquarelineDemo::rebuild_cards(void)
     if (_notif_list == nullptr) {
         return;
     }
+    lv_obj_clean(_notif_list);
     for (size_t i = 0; i < NOTIF_MAX; ++i) {
-        if (_notif_cards[i] != nullptr) {
-            lv_obj_delete(_notif_cards[i]);
-            _notif_cards[i] = nullptr;
-        }
+        _notif_cards[i] = nullptr;
     }
     _notif_open = nullptr;
+    g_drag_card = nullptr;
+    g_pressed_card = nullptr;
+    g_swallow_click = nullptr;
     _notif_count_n = 0;
     render_model();
 }
@@ -1246,11 +1814,7 @@ void SquarelineDemo::render_model(void)
     }
     /* Newest first, matching the model order. */
     for (size_t i = 0; i < _notif_model_n && i < NOTIF_MAX; ++i) {
-        const NotifRecord &rec = _notif_records[i];
-        lv_obj_t *card = build_notification_card(
-                             rec.app, rec.title, rec.text,
-                             rec.has_icon ? rec.icon : nullptr
-                         );
+        lv_obj_t *card = build_notification_card(_notif_records[i]);
         lv_obj_move_to_index(card, i);
         _notif_cards[i] = card;
         ++_notif_count_n;
@@ -1267,33 +1831,19 @@ void SquarelineDemo::relayout_notifications(void)
     if (!any) {
         _list_open = false;
     }
-    if (any && _list_open) {
-        lv_obj_remove_flag(_notif_list, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_move_foreground(_notif_list);
-    } else {
-        lv_obj_add_flag(_notif_list, LV_OBJ_FLAG_HIDDEN);
-    }
-    sync_compact();
-}
-
-void SquarelineDemo::sync_compact(void)
-{
-    /* Compact follows the list, and the count chip only earns its space when
-     * there is more than one card to page through. */
-    const bool any = _notif_count_n > 0;
-    /* Compact (small clock header) only while the list is actually open: a
-     * waiting notification must not take the time away from a glance. */
-    set_compact(any && _list_open);
-    sync_badge();
-    if (_notif_count == nullptr) {
+    const bool show = any && _list_open;
+    if (show != _list_shown) {
+        _list_shown = show;
+        transition_list(show);
         return;
     }
-    if (any && _list_open && _notif_count_n > 1) {
-        lv_obj_remove_flag(_notif_count, LV_OBJ_FLAG_HIDDEN);
+    if (_phase == ListPhase::OUT) {
+        /* Mid-change, before the swap: leave visibility to the transition and
+         * only keep the numbers right. */
         update_notif_count();
-    } else {
-        lv_obj_add_flag(_notif_count, LV_OBJ_FLAG_HIDDEN);
+        return;
     }
+    apply_list_state(show);
 }
 
 void SquarelineDemo::update_notif_count(void)
@@ -1301,8 +1851,9 @@ void SquarelineDemo::update_notif_count(void)
     if (_notif_count == nullptr) {
         return;
     }
-    lv_label_set_text_fmt(_notif_count, "%u",
-                          static_cast<unsigned>(_notif_count_n));
+    char text[24] = {};
+    snprintf(text, sizeof(text), "%u notifications", static_cast<unsigned>(_notif_count_n));
+    set_label_text(_notif_count, text);
 }
 
 void SquarelineDemo::build_notification_list(lv_obj_t *screen)
@@ -1320,7 +1871,7 @@ void SquarelineDemo::build_notification_list(lv_obj_t *screen)
     lv_obj_align(_notif_list, LV_ALIGN_TOP_MID, 0, NOTIF_LIST_Y);
     lv_obj_set_style_bg_opa(_notif_list, LV_OPA_TRANSP, 0);
     lv_obj_set_style_pad_all(_notif_list, 0, 0);
-    lv_obj_set_style_pad_row(_notif_list, 8, 0);
+    lv_obj_set_style_pad_row(_notif_list, NOTIF_GAP, 0);
     lv_obj_set_layout(_notif_list, LV_LAYOUT_FLEX);
     lv_obj_set_flex_flow(_notif_list, LV_FLEX_FLOW_COLUMN);
     /* All three axes: cross_place centres a card within its track, and track_place
@@ -1336,36 +1887,63 @@ void SquarelineDemo::build_notification_list(lv_obj_t *screen)
     lv_obj_set_scrollbar_mode(_notif_list, LV_SCROLLBAR_MODE_OFF);
     lv_obj_add_flag(_notif_list, LV_OBJ_FLAG_HIDDEN);
 
-    /* Count chip below the list, hidden until there is more than one card.
+    /* Count pill below the list, hidden until there is more than one card.
      * Bottom-aligned: it is page context for the list, not a header, and the
      * compact clock already owns the top of the face. */
     _notif_count = lv_label_create(screen);
     lv_obj_set_style_text_font(_notif_count, &font_notify_20, 0);
-    lv_obj_set_style_text_color(_notif_count, lv_color_hex(ACCENT), 0);
+    lv_obj_set_style_text_color(_notif_count, lv_color_hex(SECONDARY), 0);
+    lv_obj_set_style_bg_color(_notif_count, lv_color_hex(NOTIF_PILL_BG), 0);
+    lv_obj_set_style_bg_opa(_notif_count, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(_notif_count, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_hor(_notif_count, 14, 0);
+    lv_obj_set_style_pad_ver(_notif_count, 3, 0);
     lv_obj_align(_notif_count, LV_ALIGN_BOTTOM_MID, 0, -NOTIF_COUNT_BOTTOM);
     lv_obj_add_flag(_notif_count, LV_OBJ_FLAG_HIDDEN);
 }
 
 void SquarelineDemo::build_notification_badge(lv_obj_t *screen)
 {
-    /* Unread badge: accent pill with the count at 12 o'clock, above the date.
-     * The visible pill is 84 x 48; the hit area is extended to >= 72 px tall.
-     * At y 46..94 the bezel chord is > 280 px, so it sits well inside. */
+    /* Unread badge at 12 o'clock, above the date: a bell and the count in an
+     * accent-edged pill on a faint accent wash. Quieter than the solid accent
+     * block it replaces, so the time stays the first thing the eye lands on,
+     * while the accent edge still reads at a glance. The visible pill is
+     * 92 x 48; the hit area is extended to >= 72 px tall. At y 46..94 the bezel
+     * chord is > 280 px, so it sits well inside. */
     _notif_badge = lv_obj_create(screen);
     lv_obj_remove_style_all(_notif_badge);
     lv_obj_set_size(_notif_badge, BADGE_W, BADGE_H);
     lv_obj_align(_notif_badge, LV_ALIGN_TOP_MID, 0, BADGE_Y);
     lv_obj_set_style_radius(_notif_badge, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(_notif_badge, lv_color_hex(ACCENT), 0);
-    lv_obj_set_style_bg_opa(_notif_badge, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_opa(_notif_badge, LV_OPA_20, 0);
+    lv_obj_set_style_border_color(_notif_badge, lv_color_hex(ACCENT), 0);
+    lv_obj_set_style_border_width(_notif_badge, 2, 0);
+    lv_obj_set_style_bg_opa(_notif_badge, LV_OPA_40, LV_STATE_PRESSED);
+    lv_obj_set_layout(_notif_badge, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(_notif_badge, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(_notif_badge, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(_notif_badge, 8, 0);
+    /* Pops around its own centre (see sync_badge). */
+    lv_obj_set_style_transform_pivot_x(_notif_badge, BADGE_W / 2, 0);
+    lv_obj_set_style_transform_pivot_y(_notif_badge, BADGE_H / 2, 0);
     lv_obj_remove_flag(_notif_badge, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(_notif_badge, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_ext_click_area(_notif_badge, (TOUCH_MIN - BADGE_H) / 2 + 4);
     lv_obj_add_event_cb(_notif_badge, on_badge_clicked, LV_EVENT_CLICKED, this);
+
+    lv_obj_t *bell = lv_label_create(_notif_badge);
+    lv_label_set_text_static(bell, LV_SYMBOL_BELL);
+    lv_obj_set_style_text_font(bell, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(bell, lv_color_hex(ACCENT), 0);
+    lv_obj_remove_flag(bell, LV_OBJ_FLAG_CLICKABLE);
+
     _notif_badge_label = lv_label_create(_notif_badge);
+    lv_label_set_text_static(_notif_badge_label, "");
     lv_obj_set_style_text_font(_notif_badge_label, &font_face_text_32, 0);
-    lv_obj_set_style_text_color(_notif_badge_label, lv_color_black(), 0);
-    lv_obj_center(_notif_badge_label);
+    lv_obj_set_style_text_color(_notif_badge_label, lv_color_white(), 0);
+    lv_obj_remove_flag(_notif_badge_label, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(_notif_badge, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -1384,6 +1962,10 @@ void SquarelineDemo::drop_notification_widgets(bool delete_objects)
     /* A drag or fly-off animation in progress refers to a card about to go. */
     g_drag_card = nullptr;
     g_pressed_card = nullptr;
+    g_swallow_click = nullptr;
+    /* With delete_objects the clock labels live on, so they must come back
+     * fully drawn and in place; without it only the animations are dropped. */
+    stop_transition(delete_objects);
     if (delete_objects) {
         /* Deleting the list deletes every card with it, and each icon frees its
          * PSRAM through its own LV_EVENT_DELETE handler. */
@@ -1408,6 +1990,7 @@ void SquarelineDemo::drop_notification_widgets(bool delete_objects)
     _notif_badge_label = nullptr;
     /* Coming back to the face shows the clock, with the badge if cards wait. */
     _list_open = false;
+    _list_shown = false;
 }
 
 bool SquarelineDemo::pause(void)
