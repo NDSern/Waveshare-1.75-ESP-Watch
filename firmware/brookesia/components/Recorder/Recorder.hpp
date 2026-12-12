@@ -49,7 +49,11 @@ private:
     lv_obj_t *_path_label = nullptr;
     lv_obj_t *_level_bar = nullptr;
     lv_obj_t *_record_button = nullptr;
-    lv_obj_t *_record_button_label = nullptr;
+    lv_obj_t *_record_shape = nullptr;
+    lv_obj_t *_pulse_ring = nullptr;
+    bool _pulse_running = false;
+    /* Last button state drawn: -1 none yet, 0 idle, 1 active. */
+    int _ui_active_shown = -1;
     lv_timer_t *_ui_timer = nullptr;
 
     std::atomic<State> _state{State::Idle};
@@ -69,6 +73,7 @@ private:
     bool releaseAudioSession();
     void destroyUi();
     void updateUi();
+    void updatePulse(bool recording);
 
     static void recordTask(void *arg);
     static void buttonEvent(lv_event_t *event);
