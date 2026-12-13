@@ -1,0 +1,27 @@
+# Release overrides for everyday wear: diagnostics off, quieter logs.
+#
+# Build with both files, the defaults first:
+#   idf.py -C firmware/brookesia -B build-release \
+#     -D SDKCONFIG=build-release/sdkconfig \
+#     -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.release" build
+#
+# Nothing here changes behaviour, only what is measured and printed. The
+# FreeRTOS trace facility stays on because the power log's task list needs it;
+# with run-time stats off its per-task CPU figures read zero.
+
+# Display frame timing every 2 s while lit, and the adapter's FPS counter.
+CONFIG_BROOKESIA_DISPLAY_PERF_LOG=n
+CONFIG_ESP_LVGL_ADAPTER_ENABLE_FPS_STATS=n
+
+# Per-task CPU accounting (a timer read on every context switch).
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=n
+
+# LVGL's own log output.
+CONFIG_LV_USE_LOG=n
+
+# Shake telemetry and per-wake power logs in screen_wake.
+CONFIG_WATCH_POWER_DIAGNOSTICS=n
+
+# Warnings and errors only.
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
+CONFIG_LOG_DEFAULT_LEVEL=2

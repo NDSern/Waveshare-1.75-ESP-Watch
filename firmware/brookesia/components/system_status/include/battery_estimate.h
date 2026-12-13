@@ -16,6 +16,13 @@
  * dominated by percentage quantisation and device load swings. Until then the
  * estimate is unavailable, and the UI says so instead of inventing a value.
  *
+ * Two windows are kept. The short one (~32 min of 30 s samples) reacts to
+ * heavy use. The long one (12 h of 15 min samples) carries the estimate once
+ * the watch spends most of its time dark and drains well under 1 % per half
+ * hour, where the short window alone would only ever say "no trend". The long
+ * window is preferred once it holds at least an hour and a 2 % drop, because
+ * it averages lit bursts and dark hours instead of following the last glance.
+ *
  * No ESP-IDF or LVGL dependency so it can be unit-tested on the host.
  */
 #pragma once
@@ -39,6 +46,13 @@ extern "C" {
 /* Minimum window before a rate is trusted. */
 #define BATTERY_ESTIMATE_MIN_SPAN_S 300
 
+/* Long window: 48 x 15 min = 12 h. */
+#define BATTERY_ESTIMATE_LONG_SLOTS 48
+#define BATTERY_ESTIMATE_LONG_INTERVAL_S 900
+/* The long window takes over from the short one at this span and drop. */
+#define BATTERY_ESTIMATE_LONG_PREFER_SPAN_S 3600
+#define BATTERY_ESTIMATE_LONG_PREFER_DROP 2
+
 typedef struct {
     uint32_t tick_s;   /* monotonic seconds */
     int percent;
@@ -48,6 +62,10 @@ typedef struct {
     battery_estimate_sample_t samples[BATTERY_ESTIMATE_SLOTS];
     int count;
     int head;          /* next write slot */
+
+    battery_estimate_sample_t long_samples[BATTERY_ESTIMATE_LONG_SLOTS];
+    int long_count;
+    int long_head;
 
     /* Last observed charge state, so a query can answer "charging" or
      * "no battery" without the caller repeating it. */

@@ -11,6 +11,7 @@ idf_component_register(
              remote_input
              ble_time_svc
              time_service
+             screen_wake
     PRIV_REQUIRES espressif__esp_lvgl_adapter
 )
 

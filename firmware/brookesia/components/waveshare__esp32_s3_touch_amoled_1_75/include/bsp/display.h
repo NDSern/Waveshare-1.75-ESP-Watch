@@ -3,6 +3,7 @@
 #pragma once
 #include "esp_lcd_types.h"
 #include "esp_err.h"
+#include <stdbool.h>
 
 /* LCD color formats */
 #define ESP_LCD_COLOR_FORMAT_RGB565    (1)
@@ -103,6 +104,19 @@ int bsp_display_brightness_get(void);
  *      - ESP_ERR_INVALID_ARG   Parameter error
  */
 esp_err_t bsp_display_backlight_on(void);
+
+/**
+ * @brief Put the panel driver into Sleep In (0x10) or bring it out (0x11).
+ *
+ * Sleep In powers down more of the CO5300 than DISPOFF does. GRAM is meant to
+ * be kept, so the last frame is still there after Sleep Out, but this has to be
+ * confirmed on the hardware. After a Sleep Out the caller must wait for the
+ * panel to settle before sending DISPON.
+ *
+ * @param sleep true sends Sleep In, false sends Sleep Out
+ * @return ESP_OK on success, ESP_ERR_INVALID_STATE before the panel exists
+ */
+esp_err_t bsp_display_panel_sleep(bool sleep);
 
 /**
  * @brief Turn off display backlight

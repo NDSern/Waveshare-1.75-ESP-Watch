@@ -68,6 +68,9 @@ void battery_estimate_update(
         memset(estimate->samples, 0, sizeof(estimate->samples));
         estimate->count = 0;
         estimate->head = 0;
+        memset(estimate->long_samples, 0, sizeof(estimate->long_samples));
+        estimate->long_count = 0;
+        estimate->long_head = 0;
     }
     estimate->charging = charging;
     estimate->present = present;
@@ -78,6 +81,23 @@ void battery_estimate_update(
     }
     if (percent < 0) {
         return;
+    }
+
+    /* The long window has its own, much slower cadence. */
+    bool take_long = estimate->long_count == 0;
+    if (!take_long) {
+        const int last = (estimate->long_head - 1 + BATTERY_ESTIMATE_LONG_SLOTS) %
+                         BATTERY_ESTIMATE_LONG_SLOTS;
+        const uint32_t last_tick = estimate->long_samples[last].tick_s;
+        take_long = tick_s > last_tick && tick_s >= last_tick + BATTERY_ESTIMATE_LONG_INTERVAL_S;
+    }
+    if (take_long) {
+        estimate->long_samples[estimate->long_head].tick_s = tick_s;
+        estimate->long_samples[estimate->long_head].percent = percent;
+        estimate->long_head = (estimate->long_head + 1) % BATTERY_ESTIMATE_LONG_SLOTS;
+        if (estimate->long_count < BATTERY_ESTIMATE_LONG_SLOTS) {
+            estimate->long_count++;
+        }
     }
 
     /* Throttle to the sampling interval. The monitor calls this every second,
@@ -130,21 +150,42 @@ battery_estimate_status_t battery_estimate_minutes(
     const int oldest = slot_index(estimate, 0);
     const int newest = slot_index(estimate, estimate->count - 1);
 
-    const uint32_t span = estimate->samples[newest].tick_s -
-                          estimate->samples[oldest].tick_s;
-    if (span < MIN_USABLE_SPAN_S || span < BATTERY_ESTIMATE_MIN_SPAN_S) {
-        return BATTERY_ESTIMATE_WARMING;
+    uint32_t span = estimate->samples[newest].tick_s -
+                    estimate->samples[oldest].tick_s;
+    int drop = estimate->samples[oldest].percent -
+               estimate->samples[newest].percent;
+    /* The newest short sample is the most current percentage either way. */
+    const int percent_left = estimate->samples[newest].percent;
+
+    /* Long window endpoints, when it holds at least two samples. */
+    uint32_t long_span = 0;
+    int long_drop = 0;
+    if (estimate->long_count >= 2) {
+        const int long_oldest = (estimate->long_head - estimate->long_count +
+                                 BATTERY_ESTIMATE_LONG_SLOTS) % BATTERY_ESTIMATE_LONG_SLOTS;
+        const battery_estimate_sample_t *first = &estimate->long_samples[long_oldest];
+        /* Measure to the newest reading, which may be in the short ring. */
+        long_span = estimate->samples[newest].tick_s - first->tick_s;
+        long_drop = first->percent - percent_left;
     }
 
-    const int drop = estimate->samples[oldest].percent -
-                     estimate->samples[newest].percent;
-    if (drop < MIN_DROP_PERCENT) {
+    const bool short_ok = span >= MIN_USABLE_SPAN_S && span >= BATTERY_ESTIMATE_MIN_SPAN_S &&
+                          drop >= MIN_DROP_PERCENT;
+    const bool long_preferred = long_span >= BATTERY_ESTIMATE_LONG_PREFER_SPAN_S &&
+                                long_drop >= BATTERY_ESTIMATE_LONG_PREFER_DROP;
+    const bool long_ok = long_span >= BATTERY_ESTIMATE_MIN_SPAN_S &&
+                         long_drop >= MIN_DROP_PERCENT;
+    if (long_preferred || (!short_ok && long_ok)) {
+        span = long_span;
+        drop = long_drop;
+    } else if (!short_ok) {
+        if (span < MIN_USABLE_SPAN_S || span < BATTERY_ESTIMATE_MIN_SPAN_S) {
+            return BATTERY_ESTIMATE_WARMING;
+        }
         /* Flat or rising while plugged out: either a full battery or a stuck
          * gauge. Either way there is no honest rate to report. */
         return BATTERY_ESTIMATE_NO_TREND;
     }
-
-    const int percent_left = estimate->samples[newest].percent;
     if (percent_left <= 0) {
         if (minutes != NULL) {
             *minutes = 0;

@@ -20,9 +20,11 @@ public:
 
 private:
     static void event_handler_cb(lv_event_t *e);
+    static void timeout_click_cb(lv_event_t *e);
     static DisplayPage *_instance;
     lv_obj_t *page_root;
     lv_obj_t *label;
+    lv_obj_t *timeout_label;
     lv_obj_t *list1;
     lv_style_t style_list;
     lv_style_t style_list_btn;

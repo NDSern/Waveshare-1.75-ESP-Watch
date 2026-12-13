@@ -13,6 +13,7 @@
 
 #include "esp_log.h"
 #include "esp_random.h"
+#include "sdkconfig.h"
 #include "esp_timer.h"
 #include "host/ble_hs.h"
 #include "host/ble_store.h"
@@ -184,11 +185,20 @@ bool s_adv_enabled = true;
  * that cuts a light-sleep episode short -- measured on this board as sleep
  * residency 84% -> 92% when the radio went quiet entirely. Slowing the
  * interval keeps the phone able to reach the watch (no notifications lost)
- * for most of that gain. Only advertising is affected; a live connection runs
- * at its own 120-200 ms parameters and is untouched. */
+ * for most of that gain. A live connection has its own lit and dark profiles,
+ * see apply_link_params(). */
 constexpr uint16_t ADV_ITVL_LIT = 800;
 constexpr uint16_t ADV_ITVL_DARK = 3200;
 bool s_screen_on = true;
+
+/* A live connection while the screen is dark: nothing on the watch is waiting
+ * on the phone, so the link can be slower than the lit 120-200 ms profile. A
+ * notification still arrives within about a second and a half. 0 in Kconfig
+ * keeps the lit profile all the time. */
+#ifndef CONFIG_WATCH_BLE_DARK_INTERVAL_MS
+#define CONFIG_WATCH_BLE_DARK_INTERVAL_MS 450
+#endif
+constexpr uint32_t BLE_DARK_INTERVAL_MS = CONFIG_WATCH_BLE_DARK_INTERVAL_MS;
 
 /* Passkey for pairing. Written on the BLE host task, read by the UI timer in
  * main.cpp; 0 means "nothing to show". */
@@ -738,23 +748,38 @@ static void apply_link_params(bool fast)
         return;
     }
     struct ble_gap_upd_params params = {};
+    const bool dark = !fast && !s_screen_on && BLE_DARK_INTERVAL_MS > 200;
     if (fast) {
         params.itvl_min = 12;   // 15 ms
         params.itvl_max = 24;   // 30 ms
         params.latency = 0;
+        params.supervision_timeout = 400;  // 4 s
+    } else if (dark) {
+        /* Units of 1.25 ms. Latency 2 keeps (1 + latency) * interval under the
+         * 2 s that iOS accepts, and the 6 s supervision timeout stays above
+         * three times that. */
+        uint32_t itvl_max = (BLE_DARK_INTERVAL_MS * 4U) / 5U;
+        if (itvl_max > 533U) {
+            itvl_max = 533U;  // 666 ms, the most that fits the limits above
+        }
+        params.itvl_max = static_cast<uint16_t>(itvl_max);
+        params.itvl_min = static_cast<uint16_t>((itvl_max * 3U) / 4U);
+        params.latency = 2;
+        params.supervision_timeout = 600;  // 6 s
     } else {
         params.itvl_min = 96;   // 120 ms
         params.itvl_max = 160;  // 200 ms
         params.latency = 4;
+        params.supervision_timeout = 400;  // 4 s
     }
-    params.supervision_timeout = 400;  // 4 s
     const int rc = ble_gap_update_params(s_conn_handle, &params);
     if (rc != 0) {
         ESP_LOGW(TAG, "Link parameter update (%s) failed: %d",
                  fast ? "fast" : "slow", rc);
     } else {
         ESP_LOGI(TAG, "Link set to %s (%u-%u ms, latency %u)",
-                 fast ? "fast, for audio transfer" : "slow, battery profile",
+                 fast ? "fast, for audio transfer" :
+                 (dark ? "dark, screen off" : "slow, battery profile"),
                  static_cast<unsigned>(params.itvl_min * 5 / 4),
                  static_cast<unsigned>(params.itvl_max * 5 / 4),
                  static_cast<unsigned>(params.latency));
@@ -1198,16 +1223,9 @@ int gap_event(struct ble_gap_event *event, void *arg)
              * slave latency 4 is plenty for STATE at 1 Hz and lets the radio
              * (and the CPU behind it) sleep between packets. Defaults are
              * usually 30-50 ms, which is pure heat here. */
-            struct ble_gap_upd_params fast_to_slow = {};
-            fast_to_slow.itvl_min = 96;              // 120 ms
-            fast_to_slow.itvl_max = 160;             // 200 ms
-            fast_to_slow.latency = 4;
-            fast_to_slow.supervision_timeout = 400;  // 4 s
-            const int update_rc =
-                ble_gap_update_params(event->connect.conn_handle, &fast_to_slow);
-            if (update_rc != 0) {
-                ESP_LOGW(TAG, "Connection parameter update failed: %d", update_rc);
-            }
+            /* Same profile as every other return path; the dark variant if
+             * the phone connects while the screen is off. */
+            apply_link_params(false);
         }
         break;
     case BLE_GAP_EVENT_DISCONNECT:
@@ -1584,6 +1602,11 @@ void radio_event_handler(struct ble_npl_event *event)
         if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE && s_adv_enabled) {
             (void)ble_gap_adv_stop();
             start_advertising();
+        } else if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE && !ble_time_svc_audio_active() &&
+                   BLE_DARK_INTERVAL_MS > 200) {
+            /* Connected: move the link between the lit and dark profiles. A
+             * transfer keeps its fast link until it ends. */
+            apply_link_params(false);
         }
         break;
     case RADIO_LINK_FAST:
@@ -1619,7 +1642,7 @@ void ble_time_svc_set_screen_on(bool on)
         return;
     }
     s_screen_on = on;
-    /* Cheap and idempotent: the host task only restarts advertising when the
-     * cadence actually has somewhere to apply (disconnected and enabled). */
+    /* Cheap and idempotent: the host task restarts advertising when
+     * disconnected, or moves a live link between its lit and dark profiles. */
     post_radio_request(RADIO_ADV_INTERVAL);
 }

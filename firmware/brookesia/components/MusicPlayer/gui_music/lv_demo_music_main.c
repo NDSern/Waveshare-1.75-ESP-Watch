@@ -20,6 +20,7 @@
 #include "audio_player.h"
 #include "music_audio_upload.h"
 #include "storage_service.h"
+#include "power_mode.h"
 
 #include <string.h>
 
@@ -82,6 +83,10 @@ static void timer_cb(lv_timer_t * t);
 static void track_load(uint32_t id);
 static void stop_start_anim(lv_timer_t * t);
 static void spectrum_end_cb(lv_anim_t * a);
+static void spectrum_start(void);
+static void spectrum_stop(void);
+static void dark_end_timer_cb(lv_timer_t * t);
+static void set_background(bool active);
 static void album_fade_anim_cb(void * var, int32_t v);
 static int32_t get_cos(int32_t deg, int32_t a);
 static int32_t get_sin(int32_t deg, int32_t a);
@@ -112,6 +117,17 @@ static const lv_font_t * font_small;
 static const lv_font_t * font_large;
 static uint32_t track_id;
 static bool playing;
+/* Power: while the screen is dark nothing is drawn, but a running lv_anim still
+ * wakes LVGL at 30 fps. So the spectrum animation is replaced by a one-shot
+ * timer that fires when the track's spectrum would have ended (that end is what
+ * advances to the next track), and the animation resumes from the right point
+ * when the screen lights again. */
+static bool screen_dark;
+static lv_timer_t * dark_end_timer;
+static uint32_t dark_start_tick;
+static int32_t dark_start_i;
+/* One background claim (keeps the CPU awake for audio) while playing. */
+static bool background_held;
 static bool start_anim;
 static int32_t start_anim_values[40];
 static lv_obj_t * play_obj;
@@ -382,6 +398,11 @@ lv_obj_t * lv_demo_music_main_create(lv_obj_t * parent, file_iterator_instance_t
 
 void lv_demo_music_main_close(void)
 {
+    if(dark_end_timer) {
+        lv_timer_delete(dark_end_timer);
+        dark_end_timer = NULL;
+    }
+    set_background(false);
     if(stop_start_anim_timer) {
         lv_timer_del(stop_start_anim_timer);
         stop_start_anim_timer = NULL;
@@ -468,15 +489,8 @@ void lv_demo_music_resume(void)
     }
 
     spectrum_i = spectrum_i_pause;
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_values(&a, spectrum_i, spectrum_len - 1);
-    lv_anim_set_exec_cb(&a, spectrum_anim_cb);
-    lv_anim_set_var(&a, spectrum_obj);
-    lv_anim_set_duration(&a, ((spectrum_len - spectrum_i) * 1000) / 30);
-    lv_anim_set_playback_duration(&a, 0);
-    lv_anim_set_completed_cb(&a, spectrum_end_cb);
-    lv_anim_start(&a);
+    spectrum_start();
+    set_background(true);
 
     if(sec_counter_timer) lv_timer_resume(sec_counter_timer);
     lv_slider_set_range(slider_obj, 0, lv_demo_music_get_track_length(track_id));
@@ -494,9 +508,10 @@ void lv_demo_music_pause(void)
 
     playing = false;
     pause = true;
+    spectrum_stop();
+    set_background(false);
     spectrum_i_pause = spectrum_i;
     spectrum_i = 0;
-    lv_anim_delete(spectrum_obj, spectrum_anim_cb);
     lv_obj_invalidate(spectrum_obj);
     lv_image_set_scale(album_image_obj, LV_SCALE_NONE);
     if(sec_counter_timer) lv_timer_pause(sec_counter_timer);
@@ -508,6 +523,21 @@ void lv_demo_music_pause(void)
 void lv_demo_music_exit_pause(void)
 {
     pause_exit = true;
+}
+
+void lv_demo_music_set_screen_on(bool on)
+{
+    if(screen_dark == !on) {
+        return;
+    }
+    if(!playing) {
+        screen_dark = !on;
+        return;
+    }
+    /* Stop under the old mode, then start again under the new one. */
+    spectrum_stop();
+    screen_dark = !on;
+    spectrum_start();
 }
 
 /**********************
@@ -1104,6 +1134,10 @@ static void spectrum_draw_event_cb(lv_event_t * e)
     else if(code == LV_EVENT_DELETE) {
         lv_anim_delete(NULL, start_anim_cb);
         lv_anim_delete(NULL, spectrum_anim_cb);
+        if(dark_end_timer) {
+            lv_timer_delete(dark_end_timer);
+            dark_end_timer = NULL;
+        }
         if(start_anim && stop_start_anim_timer) {
             lv_timer_delete(stop_start_anim_timer);
             stop_start_anim_timer = NULL;
@@ -1230,6 +1264,74 @@ static void spectrum_end_cb(lv_anim_t * a)
 {
     LV_UNUSED(a);
     lv_demo_music_album_next(true);
+}
+
+/* Starts the spectrum from spectrum_i: the 30 fps animation while lit, or the
+ * single end-of-track timer while dark. */
+static void spectrum_start(void)
+{
+    if(spectrum_obj == NULL || spectrum_len == 0) {
+        return;
+    }
+    if(spectrum_i < 0) spectrum_i = 0;
+    if(spectrum_i > (int32_t)spectrum_len - 1) spectrum_i = spectrum_len - 1;
+
+    if(screen_dark) {
+        const uint32_t remaining = (((uint32_t)spectrum_len - 1 - (uint32_t)spectrum_i) * 1000U) / 30U;
+        dark_start_tick = lv_tick_get();
+        dark_start_i = spectrum_i;
+        if(dark_end_timer) {
+            lv_timer_delete(dark_end_timer);
+        }
+        dark_end_timer = lv_timer_create(dark_end_timer_cb, remaining > 0 ? remaining : 1, NULL);
+        if(dark_end_timer) {
+            lv_timer_set_repeat_count(dark_end_timer, 1);
+        }
+        return;
+    }
+
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_values(&a, spectrum_i, spectrum_len - 1);
+    lv_anim_set_exec_cb(&a, spectrum_anim_cb);
+    lv_anim_set_var(&a, spectrum_obj);
+    lv_anim_set_duration(&a, ((spectrum_len - spectrum_i) * 1000) / 30);
+    lv_anim_set_playback_duration(&a, 0);
+    lv_anim_set_completed_cb(&a, spectrum_end_cb);
+    lv_anim_start(&a);
+}
+
+/* Stops whichever is running and leaves spectrum_i at the current position. */
+static void spectrum_stop(void)
+{
+    if(dark_end_timer) {
+        lv_timer_delete(dark_end_timer);
+        dark_end_timer = NULL;
+        const uint32_t elapsed = lv_tick_elaps(dark_start_tick);
+        int32_t i = dark_start_i + (int32_t)((elapsed * 30U) / 1000U);
+        if(i > (int32_t)spectrum_len - 1) i = spectrum_len - 1;
+        spectrum_i = i;
+    }
+    if(spectrum_obj) {
+        lv_anim_delete(spectrum_obj, spectrum_anim_cb);
+    }
+}
+
+static void dark_end_timer_cb(lv_timer_t * t)
+{
+    LV_UNUSED(t);
+    /* A repeat count of 1 deletes the timer after this callback. */
+    dark_end_timer = NULL;
+    lv_demo_music_album_next(true);
+}
+
+static void set_background(bool active)
+{
+    if(active == background_held) {
+        return;
+    }
+    background_held = active;
+    power_mode_background(active);
 }
 
 static void stop_start_anim(lv_timer_t * t)

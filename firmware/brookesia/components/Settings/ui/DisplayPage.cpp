@@ -2,6 +2,7 @@
 #include "SettingsUI.hpp"
 #include "esp_log.h"
 #include "../Settings.hpp"
+#include "screen_wake.hpp"
 
 #define ESP_UTILS_LOG_TAG "BS:DisplayPage"
 #include "esp_lib_utils.h"
@@ -19,9 +20,23 @@ namespace esp_brookesia::apps
         return _instance;
     }
 
+    namespace
+    {
+        /* Choices for the "Screen off after" row. Short by design: the panel is
+         * the largest single power draw while lit. */
+        constexpr uint32_t TIMEOUT_CHOICES_MS[] = {5000, 10000, 15000, 30000};
+
+        void set_timeout_text(lv_obj_t *value_label, uint32_t timeout_ms)
+        {
+            if (value_label != nullptr) {
+                lv_label_set_text_fmt(value_label, "%lu s", static_cast<unsigned long>(timeout_ms / 1000));
+            }
+        }
+    }
+
     DisplayPage::DisplayPage(bool use_status_bar, bool use_navigation_bar)
         : App("Display", nullptr, true, use_status_bar, use_navigation_bar),
-          page_root(nullptr), label(nullptr), list1(nullptr)
+          page_root(nullptr), label(nullptr), timeout_label(nullptr), list1(nullptr)
     {
     }
 
@@ -62,7 +77,9 @@ namespace esp_brookesia::apps
         lv_obj_set_style_text_color(title, lv_color_hex(settings_ui::COLOR_PRIMARY_TEXT), LV_PART_MAIN);
         lv_obj_align(title, LV_ALIGN_TOP_LEFT, 0, 0);
 
-        int32_t value = bsp_display_brightness_get();
+        /* The saved level, not the panel's current one, which reads low while
+         * the idle dim or a battery cap is in effect. */
+        int32_t value = brookesia::screen_wake::user_brightness();
         if (value < 20) {
             value = 20;
         } else if (value > 100) {
@@ -83,6 +100,15 @@ namespace esp_brookesia::apps
 
         settings_ui::style_slider(brightness_slider);
         lv_obj_add_event_cb(brightness_slider, event_handler_cb, LV_EVENT_VALUE_CHANGED, this);
+
+        /* Tap to cycle through the choices; saved across reboots. Apps get a
+         * longer timeout of their own (Kconfig) or whichever is longer. */
+        lv_obj_t *timeout_row = settings_ui::add_info_row(list1, nullptr, "Screen off after", "", style_list_btn);
+        lv_obj_add_flag(timeout_row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_style(timeout_row, &style_list_btn_pressed, LV_STATE_PRESSED);
+        timeout_label = lv_obj_get_child(timeout_row, -1);
+        set_timeout_text(timeout_label, brookesia::screen_wake::idle_timeout_ms());
+        lv_obj_add_event_cb(timeout_row, timeout_click_cb, LV_EVENT_CLICKED, this);
         return true;
     }
 
@@ -98,7 +124,27 @@ namespace esp_brookesia::apps
         if (instance->label != nullptr) {
             lv_label_set_text_fmt(instance->label, "%ld%%", static_cast<long>(value));
         }
-        bsp_display_brightness_set(value);
+        /* Through screen_wake, so the dim and wake fades use this level and it
+         * is kept across reboots. */
+        brookesia::screen_wake::set_user_brightness(static_cast<int>(value));
+    }
+
+    void DisplayPage::timeout_click_cb(lv_event_t *e)
+    {
+        DisplayPage *instance = static_cast<DisplayPage *>(lv_event_get_user_data(e));
+        if (instance == nullptr) {
+            return;
+        }
+        const uint32_t current = brookesia::screen_wake::idle_timeout_ms();
+        uint32_t next = TIMEOUT_CHOICES_MS[0];
+        for (uint32_t choice : TIMEOUT_CHOICES_MS) {
+            if (choice > current) {
+                next = choice;
+                break;
+            }
+        }
+        brookesia::screen_wake::set_idle_timeout_ms(next);
+        set_timeout_text(instance->timeout_label, brookesia::screen_wake::idle_timeout_ms());
     }
 
     bool DisplayPage::back()
@@ -116,6 +162,7 @@ namespace esp_brookesia::apps
             lv_obj_del(page_root);
             page_root = nullptr;
             label = nullptr;
+            timeout_label = nullptr;
             list1 = nullptr;
             settings_ui::reset_list_styles(style_list, style_list_btn, style_list_text, style_list_btn_pressed);
         }

@@ -30,6 +30,9 @@ void lv_demo_music_play(uint32_t id);
 void lv_demo_music_resume(void);
 void lv_demo_music_pause(void);
 void lv_demo_music_exit_pause(void);
+/* Called on screen on/off: replaces the 30 fps spectrum animation with one
+ * end-of-track timer while the panel is dark. */
+void lv_demo_music_set_screen_on(bool on);
 void lv_demo_music_album_next(bool next);
 
 /**********************

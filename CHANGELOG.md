@@ -6,6 +6,17 @@ All notable repository and firmware changes are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- Brookesia firmware power saving (hardware validation pending): apps now time
+  out after 30 s instead of keeping the screen lit, the dark touch tick drops to
+  250 ms with the touch interrupt counting taps, rendering pauses while dark, the
+  panel enters Sleep In after 45 s dark, the CPU boost follows playback and
+  recording rather than the app in front, the BLE link and battery polling slow
+  down while dark, brightness and screen timeout are saved, and the battery
+  estimate keeps a 12 h window. IMU wake-on-motion is available behind a Kconfig
+  option, off by default. A `sdkconfig.release` fragment turns diagnostics off.
+
 ### Added
 
 - A Brookesia Button Test factory application that reads the conditioned PWR
