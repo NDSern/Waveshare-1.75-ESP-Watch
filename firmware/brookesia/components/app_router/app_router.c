@@ -18,7 +18,7 @@ void app_router_set_opener(app_open_fn_t opener)
 
 bool app_router_open(const char *name)
 {
-    return (s_opener != nullptr) && (name != nullptr) && s_opener(name);
+    return (s_opener != NULL) && (name != NULL) && s_opener(name);
 }
 
 void app_router_set_home_handler(app_home_fn_t handler)
@@ -28,5 +28,5 @@ void app_router_set_home_handler(app_home_fn_t handler)
 
 bool app_router_home(void)
 {
-    return (s_home_handler != nullptr) && s_home_handler();
+    return (s_home_handler != NULL) && s_home_handler();
 }

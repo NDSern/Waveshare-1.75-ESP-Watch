@@ -294,7 +294,7 @@ static void update_status(lv_obj_t *label, lv_obj_t *runtime, lv_obj_t *wifi,
             lv_obj_remove_flag(label, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(runtime, LV_OBJ_FLAG_HIDDEN);
         } else {
-            char percent[8] = {};
+            char percent[16] = {};
             snprintf(percent, sizeof(percent), "%d%%", pct);
             set_label_text(label, percent);
             set_text_color(label, snap.charging ? CHARGING : pct <= 15 ? LOW : SECONDARY);
@@ -964,7 +964,7 @@ void SquarelineDemo::sync_badge(void)
         lv_obj_add_flag(_notif_badge, LV_OBJ_FLAG_HIDDEN);
         return;
     }
-    char count[8] = {};
+    char count[16] = {};
     snprintf(count, sizeof(count), "%u", static_cast<unsigned>(_notif_model_n));
     const char *shown = lv_label_get_text(_notif_badge_label);
     const bool changed = shown == nullptr || strcmp(shown, count) != 0;
