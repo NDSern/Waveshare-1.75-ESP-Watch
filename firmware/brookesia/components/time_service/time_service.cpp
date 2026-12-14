@@ -7,6 +7,7 @@
 #include "time_service.hpp"
 
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -62,6 +63,22 @@ uint8_t to_bcd(int value)
 int from_bcd(uint8_t value)
 {
     return ((value >> 4) * 10) + (value & 0x0F);
+}
+
+// Seconds since 1970-01-01 for a broken-down UTC time. ESP-IDF v5.x builds
+// against newlib, which has no timegm(), so convert with the civil-calendar
+// day count instead (valid for any Gregorian date).
+time_t utc_to_epoch(const struct tm &utc)
+{
+    int64_t year = static_cast<int64_t>(utc.tm_year) + 1900;
+    const int64_t month = utc.tm_mon + 1;
+    year -= month <= 2 ? 1 : 0;
+    const int64_t era = (year >= 0 ? year : year - 399) / 400;
+    const int64_t year_of_era = year - era * 400;
+    const int64_t day_of_year = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + utc.tm_mday - 1;
+    const int64_t day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    const int64_t days = era * 146097 + day_of_era - 719468;
+    return static_cast<time_t>(days * 86400 + utc.tm_hour * 3600 + utc.tm_min * 60 + utc.tm_sec);
 }
 
 esp_err_t read_regs(uint8_t reg, uint8_t *buf, size_t len)
@@ -171,7 +188,7 @@ esp_err_t read_rtc_time(time_t *epoch, bool *oscillator_running)
         (utc.tm_year + 1900) < MIN_VALID_YEAR) {
         return ESP_ERR_INVALID_RESPONSE;
     }
-    const time_t value = timegm(&utc);
+    const time_t value = utc_to_epoch(utc);
     if (value <= 0) {
         return ESP_ERR_INVALID_RESPONSE;
     }
