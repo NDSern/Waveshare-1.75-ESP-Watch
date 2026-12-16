@@ -1105,9 +1105,11 @@ void poll_notification(lv_timer_t *)
             face->remove_notification(key);
             continue;
         }
+        /* A re-synced card goes in quietly: no short look, no wake. */
+        const bool resync = was_just_cleared(key);
         const bool is_new =
-            face->upsert_notification(key, app, title, text, has_icon ? icon : nullptr);
-        if (!is_new || was_just_cleared(key)) {
+            face->upsert_notification(key, app, title, text, has_icon ? icon : nullptr, resync);
+        if (!is_new || resync) {
             continue;
         }
         got_new = true;

@@ -1425,7 +1425,14 @@ void set_brightness_cap(int pct)
         }
         return;
     }
-    stop_fade();
+    if (s_fade_timer != nullptr) {
+        /* A wake or undim fade is still ramping. Stopping it here would leave
+         * the panel at whatever partial level it had reached; retarget it to
+         * the level the new cap allows instead. */
+        fade_brightness(bsp_display_brightness_get(), capped_brightness(s_brightness),
+                        UNDIM_FADE_MS, FadeDone::NOTHING);
+        return;
+    }
 
     const int current = bsp_display_brightness_get();
     if (pct < current) {

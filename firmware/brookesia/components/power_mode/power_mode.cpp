@@ -9,6 +9,7 @@
 #include "esp_log.h"
 #include "esp_pm.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include <atomic>
@@ -22,8 +23,13 @@ esp_pm_lock_handle_t s_sleep_lock = nullptr;
 bool s_locks_ready = false;
 int s_demand_count = 0;
 /* The demand count is changed from the LVGL task (main.cpp) and, since audio
- * and recording claim it themselves, from their worker tasks too. */
-portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+ * and recording claim it themselves, from their worker tasks too. A mutex, not
+ * a spinlock: the count change and the PM lock call it decides must happen as
+ * one step, or a release from one task can run before the matching acquire
+ * from another and leave the locks held with the count at zero. The PM calls
+ * and the log line may block, which a critical section does not allow. */
+StaticSemaphore_t s_mutex_buf;
+SemaphoreHandle_t s_mutex = xSemaphoreCreateMutexStatic(&s_mutex_buf);
 std::atomic<int> s_background_count{0};
 
 /* 0 = not created, 1 = being created, 2 = done. Claims can now arrive from
@@ -65,11 +71,10 @@ void power_mode_demanding(bool demanding)
         return;
     }
 
-    /* Decide under the spinlock, act on the PM locks outside it: the PM calls
-     * are thread safe, and logging inside a critical section is not allowed. */
+    /* Decide and act under one mutex (see s_mutex). */
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
     bool acquire = false;
     bool release = false;
-    portENTER_CRITICAL(&s_lock);
     if (demanding) {
         acquire = (s_demand_count == 0);
         ++s_demand_count;
@@ -77,7 +82,6 @@ void power_mode_demanding(bool demanding)
         --s_demand_count;
         release = (s_demand_count == 0);
     }
-    portEXIT_CRITICAL(&s_lock);
 
     if (acquire) {
         if (s_cpu_lock != nullptr) {
@@ -96,6 +100,7 @@ void power_mode_demanding(bool demanding)
         }
         ESP_LOGI(TAG, "demand off: back to 80 MHz + light sleep");
     }
+    xSemaphoreGive(s_mutex);
 }
 
 void power_mode_background(bool active)

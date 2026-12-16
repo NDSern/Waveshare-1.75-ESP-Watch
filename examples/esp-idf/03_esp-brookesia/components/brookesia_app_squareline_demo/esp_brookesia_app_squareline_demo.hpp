@@ -60,11 +60,13 @@ public:
      * and coming back; only the widgets are ephemeral.
      *
      * @param icon 72-byte 1-bit 24x24 mask, or nullptr for a card with no icon.
+     * @param quiet Insert without the short look: for a card the user has
+     *        already been told about (the re-sync after a reconnect).
      * @return true when `key` was not already showing (a new card), false when
      *         an existing card was updated in place.
      */
     bool upsert_notification(uint32_t key, const char *app, const char *title,
-                             const char *text, const uint8_t *icon);
+                             const char *text, const uint8_t *icon, bool quiet = false);
 
     /**
      * Copies the keys of the cards currently held, newest first.

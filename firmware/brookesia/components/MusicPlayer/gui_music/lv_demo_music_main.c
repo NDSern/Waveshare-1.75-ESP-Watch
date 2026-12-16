@@ -1273,8 +1273,8 @@ static void spectrum_start(void)
     if(spectrum_obj == NULL || spectrum_len == 0) {
         return;
     }
-    if(spectrum_i < 0) spectrum_i = 0;
-    if(spectrum_i > (int32_t)spectrum_len - 1) spectrum_i = spectrum_len - 1;
+    /* spectrum_i is unsigned: only the upper bound needs clamping. */
+    if(spectrum_i > spectrum_len - 1) spectrum_i = spectrum_len - 1;
 
     if(screen_dark) {
         const uint32_t remaining = (((uint32_t)spectrum_len - 1 - (uint32_t)spectrum_i) * 1000U) / 30U;

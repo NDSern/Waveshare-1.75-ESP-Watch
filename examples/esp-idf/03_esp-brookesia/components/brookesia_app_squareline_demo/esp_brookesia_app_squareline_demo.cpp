@@ -1887,7 +1887,7 @@ void SquarelineDemo::replace_card(size_t at)
 }
 
 bool SquarelineDemo::upsert_notification(uint32_t key, const char *app, const char *title,
-                                         const char *text, const uint8_t *icon)
+                                         const char *text, const uint8_t *icon, bool quiet)
 {
     const char *safe_app = app != nullptr ? app : "";
     const char *safe_title = title != nullptr ? title : "";
@@ -1969,8 +1969,13 @@ bool SquarelineDemo::upsert_notification(uint32_t key, const char *app, const ch
         }
         /* A new card on the face gets a short look, then the clock comes back
          * with the badge showing it is still waiting. This also relays the
-         * list out (count pill, badge). */
-        open_notification_list(true);
+         * list out (count pill, badge). A quiet insert (re-sync) only relays
+         * it out, so the badge count is right without opening the list. */
+        if (quiet) {
+            relayout_notifications();
+        } else {
+            open_notification_list(true);
+        }
     }
     return true;
 }

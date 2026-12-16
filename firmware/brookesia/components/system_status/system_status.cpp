@@ -1230,7 +1230,7 @@ public:
          * breathes instead of blinking. */
         animate_battery_ring_opa(_battery_ring,
                                  lv_obj_get_style_arc_opa(_battery_ring, LV_PART_INDICATOR),
-                                 dim ? BATTERY_RING_PULSE_DIM : LV_OPA_COVER,
+                                 dim ? BATTERY_RING_PULSE_DIM : static_cast<lv_opa_t>(LV_OPA_COVER),
                                  BATTERY_ALERT_EASE_MS, 0, 1, nullptr);
     }
 
